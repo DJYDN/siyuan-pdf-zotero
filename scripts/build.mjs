@@ -78,9 +78,27 @@ function run() {
     fs.cpSync(path.join(root, "i18n"), path.join(dist, "i18n"), {recursive: true});
     fs.cpSync(path.join(root, "styles"), path.join(dist, "styles"), {recursive: true});
     // README.md references docs/screenshots/* by relative path; bazaar + in-plugin previews need them.
+    // Copy only the assets the README actually embeds: copying the whole docs tree also shipped every
+    // design note and dev report, which grew package.zip from ~8 MB to ~21 MB for no benefit.
     const docsDir = path.join(root, "docs");
-    if (fs.existsSync(docsDir)) {
-        fs.cpSync(docsDir, path.join(dist, "docs"), {recursive: true});
+    const readmePath = path.join(root, "README.md");
+    if (fs.existsSync(docsDir) && fs.existsSync(readmePath)) {
+        const readme = fs.readFileSync(readmePath, "utf8");
+        const refs = new Set();
+        for (const match of readme.matchAll(/docs\/[^\s)"'<>]+/g)) refs.add(match[0]);
+        let copiedDocs = 0;
+        for (const rel of refs) {
+            const from = path.join(root, rel);
+            if (!fs.existsSync(from)) {
+                console.warn(`[build] README references a missing file: ${rel}`);
+                continue;
+            }
+            const to = path.join(dist, rel);
+            fs.mkdirSync(path.dirname(to), {recursive: true});
+            fs.copyFileSync(from, to);
+            copiedDocs += 1;
+        }
+        console.log(`[build] docs assets copied: ${copiedDocs} (README-referenced only)`);
     } else {
         console.warn("[build] missing optional dir: docs");
     }
