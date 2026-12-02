@@ -10,7 +10,7 @@
 
 本地优先：不修改原始 PDF、不写 Zotero 数据库、OCR 与翻译服务全部跑在本机。
 
-当前版本：**v0.9.96** · [统一发布页](https://github.com/DJYDN/siyuan-pdf-zotero/releases/tag/v0.9.96)
+当前版本：**v0.9.99** · [最新发布](https://github.com/DJYDN/siyuan-pdf-zotero/releases/latest)
 
 ---
 
@@ -26,6 +26,9 @@
 - **文献网络（新）**：右键文献按 Connected Papers 方式展开先期 / 衍生工作，节点大小=被引、颜色=年份、距离=共被引相似度，可直接把节点加入文献矩阵。
 - **文献矩阵画廊（新）**：矩阵第四种视图，条目 / 笔记 / 标注三种卡片墙；封面、评级、简记、阅读状态一屏浏览，可切布局与字段。
 - **Zotero 深度集成**：Local API 搜索、Collection 过滤、结构化引文、121 种 CSL 样式、引文编号自动刷新。
+- **研究记忆与知识图谱（0.9.99）**：把读过的文献沉淀成可审阅的主张库——每条主张的来源关系分「已定位摘录」「已审阅支持」，AI 只能提候选，不能自己盖章；领域认识可作证据，研究路径只作导航，偏好只影响工作方式；公式、适用条件、分歧与用户决定都可记录、可回退。
+- **问答回答分层（0.9.99）**：作者原话、跨文献综合、用户假设、模型推测、未知分别标注；历史 AI 回答标记为「非证据」；证据不足时明确弃答，不再硬编。
+- **数据改动可控（0.9.99）**：写入统一走「草稿 → 校验 → 串行落盘 → 成功后才发布」，保存被拒或并发冲突不改变当前状态；迁移前写只读快照，并提供只读审计预览与副本回滚演练。
 - **设置已重构**：5 个一级页 + 全局搜索 + 即时生效；需要重启服务的项通过顶部「立即应用」统一生效。
 
 ---
@@ -101,7 +104,8 @@ Texo / UniMERNet / Pix2Text 三引擎独立服务，可单独启停；公式优�
 ### 1. 插件本体
 
 1. 安装思源桌面版 **3.8.7+**；
-2. `设置 → 集市 → 已下载 → 安装本地插件`，选择 `siyuan-pdf-zotero-0.9.63.zip`；
+2. 在 `设置 → 集市 → 插件` 搜索 **PDF × Zotero** 安装（集市读取 Latest Release 的 `package.zip`）；
+   - 也可手动离线安装：从 [最新发布](https://github.com/DJYDN/siyuan-pdf-zotero/releases/latest) 下载 `package.zip`，在 `设置 → 集市 → 已下载 → 安装本地插件` 中选择；
    - 压缩包已按思源插件规范打包：`plugin.json`、`index.js`、`i18n/`、`styles/` 等直接位于 zip 根目录，**没有嵌套文件夹**；
 3. 启用插件，右侧栏会出现 **PDF × Zotero** Dock，顶栏出现打开 PDF 的图标。
 
@@ -233,6 +237,51 @@ Texo / UniMERNet / Pix2Text 三引擎独立服务，可单独启停；公式优�
 - 支持附件（无法读取文本时会明确提示）、历史保留天数、每 PDF 会话数限制；
 - 一键把 Q/A 插入笔记为自定义样式的块（颜色/字号/字体/圆角可调，带实时预览）。
 
+### 研究记忆与知识图谱（0.9.99）
+
+把阅读过的东西沉淀成可以追溯、可以审阅、可以回退的知识，而不是只留一堆摘要。
+
+**来源关系分三档**
+
+- **已定位摘录**：知道原文在哪个 PDF 的哪一页哪一句，但这只说明「摘录存在」，不等于「支持了某条主张」；
+- **已审阅支持**：人工确认过这条摘录确实支持该主张，才算证据；
+- **候选关系**：AI 自动提出，等人工审阅。支持、反驳、改进、依赖、迁移这类强关系必须给出可逐字定位的关系摘录，**不能拿两端节点各自的来源冒充关系证据**。
+
+旧数据不会自动升级为「已证成」，升级必须有人点过。
+
+**三类长期记忆分开**
+
+| 类别 | 作用 |
+|---|---|
+| 领域认识 | 可作为证据参与问答 |
+| 研究路径 | 只作导航记录（从哪个问题走到了哪里） |
+| 协作偏好 / 用户决定 | 只影响工作方式，不当证据 |
+
+检索与支持判断不使用路径或偏好；跨项目节点默认不可访问，需要显式打开。
+
+**适用条件三态**
+
+「未评估」（字段缺失）、「确认无条件」（空串）、「有边界」（文本）不再混同。修订候选省略条件时保留原边界；边界不同或未评估的，拒绝合并。
+
+**公式块**
+
+人工输入 LaTeX、变量、单位与适用条件，可关联 PDF 摘录并跳回原页。状态区分「人工转录」与「原文已核验」——只有带本项目来源且由人触发核验才标为已核验，编辑后自动回落。PDF 版本失效或待复核的公式不进入后续问答记忆。
+
+**维护提案是结构化的**
+
+`no_change` / `attach_source` / `revise_assertion` / `create_candidate` / `refine_condition` / `record_dispute`。补充来源只增加已定位摘录，不改正文；锁定节点不接受 AI 补证；空白、寒暄、无新增信息在调用模型前就直接返回 `no_change`。
+
+**图谱操作**
+
+空详情栏自动收起；滚轮缩放、拖动平移、双击节点聚焦、`0` 复位；方向键循环选中，节点带完整 aria 标签。大项目以有限概览进入，双击只展开两层关联，`Alt+←/→` 返回前进。视角（焦点、搜索、缩放、平移、选中节点）按项目保存，重开恢复。
+
+### 数据安全与迁移
+
+- **写入统一为事务**：弹窗编辑、项目绑定、高亮证据、会话切换、图谱增删改与撤销都走「草稿 → 校验 → 串行落盘 → 成功后才发布」。保存被拒或并发冲突时不改变当前状态，也不把高亮画成已保存。
+- **来源新鲜度审计**：PDF 指纹变化、移出项目或本地 mtime 变化时，已审阅支持降为待复核、已审阅关系降为候选、公式标为待复核。页级检查还能发现「附件没变但引文已不在该页」。
+- **保守迁移**：加载旧状态前写入只读快照 `knowledge-migration-backup-v1`；只补默认值与清理明显非法引用，**不删除**证据、节点、关系或撤销记录。新增结构完整性校验，候选写入若引入悬空引用会被拒绝。
+- **先预演再上真机**：`npm run audit:preview` 在内存中跑迁移与页级审计，报告会降级/退役哪些记录但不写盘；`npm run rehearse:migration` 在 `backup/` 副本上验证迁移、重启读取与失败回滚，不触碰运行中的插件。
+
 ### 笔记本 AI 自动化（后台）
 
 - 监听目标笔记本新文档，自动生成摘要并维护索引表；
@@ -253,7 +302,26 @@ Texo / UniMERNet / Pix2Text 三引擎独立服务，可单独启停；公式优�
 
 ## 从 v0.9.56 以来的主要变化
 
-> 完整清单见 [CHANGELOG.md](CHANGELOG.md)，发布说明见 [release-notes/v0.9.63.md](release-notes/v0.9.63.md)。
+> 完整清单见 [CHANGELOG.md](CHANGELOG.md)，发布说明见 [release-notes/v0.9.99.md](release-notes/v0.9.99.md)。
+
+**v0.9.99 — 研究记忆可审阅，问答给出来源，数据改动可控**
+
+- 来源关系分为「已定位摘录 / 已审阅支持 / 候选」，AI 只能提候选；强关系必须给出可逐字定位的关系摘录；
+- 长期记忆按作用域拆分：领域认识可作证据，研究路径只作导航，偏好与用户决定只影响工作方式；
+- 适用条件改为三态（未评估 / 确认无条件 / 有边界）；公式块区分「人工转录」与「原文已核验」；
+- 问答回答分层标注来源，历史 AI 回答标记为非证据，证据不足时明确弃答；新增离线质量基线 `npm run test:quality`；
+- 所有知识写入统一走事务提交；新增只读审计预览与副本迁移演练；
+- 图谱支持缩放、平移、键盘操作与视角持久化，空详情栏自动收起；
+- 修复：选区后悬浮工具栏不显示、重开图谱画布空白、分屏时引文写入错误文档、后台 PDF 页跳转空白。
+
+**v0.9.96 — 文献网络、阅读统计与矩阵画廊**
+
+- 新增**文献网络**：右键按 Connected Papers 方式展开先期/衍生工作，节点大小=被引、颜色=年份、距离=共被引；
+- 新增**阅读统计**：自动记录每页停留时长，派生进度、状态、时长与最近阅读；
+- 新增**矩阵画廊**：条目/笔记/标注三种卡片墙，封面、评级、简记、阅读状态一屏浏览；
+- 新增评级与期刊标签（easyScholar 自备密钥），文献列表带缩略图与批量操作。
+
+**v0.9.57–0.9.63 — OCR 与设置重构**
 
 - OCR 从单服务升级为 **Pix2Text / UniMERNet / Texo 三引擎独立服务**，新增 Texo 与 UniMERNet/Pix2Text 独立便携包；
 - OCR 结果弹窗重做为 Texo 风格（源码/渲染同屏、KaTeX/MathLive 切换、10 种复制格式、自动复制、换图重识别、示例图）；
@@ -266,6 +334,15 @@ Texo / UniMERNet / Pix2Text 三引擎独立服务，可单独启停；公式优�
 ---
 
 ## 已知限制
+
+**研究记忆（0.9.99）仍是阶段性实现**
+
+- 真机端到端验收（T21 迁移演练、T22 P0–P11、T23 发布签字）尚未在真实 SiYuan 环境走完，本版按「可试用、可回退」发布；
+- 身份召回、语义相似只用于**排序与提示**，不等于语义去重，也不会自动合并节点；
+- 自动核验的原式提取、跨会话布局持久化、真正的语义去重与条件比较还未完成；
+- 升级前建议先跑只读预演：`npm run audit:preview`，确认会降级/退役哪些记录再决定是否迁移。
+
+**其他**
 
 - 大型多行公式（`aligned` / `cases`）仍可能识别错误，需人工校对；排版只改空白不改语义，不能修复识别本身；
 - Texo 只识别公式；表格/整页文字请用 Pix2Text；
@@ -288,34 +365,47 @@ src/
   ui/settings-dialog.ts 设置对话框（5 页 + 搜索 + 即时生效）
   ui/ocr-dialog.ts      OCR 结果弹窗（Texo 风格 + 自动排版）
   ui/formula-format.ts  公式块右键「格式化公式」
+  ui/knowledge-dialog.ts 知识图谱弹窗（视角、审阅、公式块）
+  ui/graph-dialog.ts    文献网络（Connected Papers 式探索）
+  ui/reading-stats.ts   阅读统计面板
   ocr/                  OCR 客户端、引擎注册表、多服务、LaTeX→Typst、LaTeX 排版
-  matrix/               文献矩阵
+  qa/                   问答上下文与分节、回答来源策略、研究记忆、项目检索、身份召回
+  graph/                文献网络数据采集（OpenAlex / Semantic Scholar）
+  matrix/               文献矩阵与画廊
   template/             笔记模板引擎
   translation/          翻译服务、PDF2zh、Doc2X、目标语言
   reading/              阅读统计、采集器、easyScholar 期刊标签
   pdf/                  PDF.js 封装
 release/                便携包目录与 zip
-scripts/                构建、测试、运行时裁剪、模型转换
+scripts/                构建、测试、运行时裁剪、模型转换、迁移演练与质量基线
 tests/                  Node 单元/DOM 测试
 ```
 
 ## 构建与测试
 
 ```powershell
-node node_modules\typescript\bin\tsc --noEmit
-node scripts\build-tests.mjs
-node tests\run-all.mjs
+npm run typecheck        # tsc --noEmit
+npm test                 # 构建测试产物 + 跑全部单元/DOM 测试
 
-node scripts\build.mjs
-node scripts\install-plugin.mjs --workspace "C:\Users\Asus\SiYuan\Dataset"
+npm run build            # 构建插件到 dist/
+npm run install-plugin -- --workspace "C:\Users\Asus\SiYuan\Dataset"
+```
+
+研究记忆相关的验证工具（都只读或在副本上操作，不写运行中的数据）：
+
+```powershell
+npm run audit:preview        # 只读预演迁移与页级审计，报告会降级/退役哪些记录
+npm run rehearse:migration   # 在 backup/ 副本上验证迁移、重启读取与失败回滚
+npm run test:quality         # 离线问答质量基线，输出可对比 JSON
+npm run test:e2e             # 真实 SiYuan 环境的端到端用例
 ```
 
 当前验证结果：
 
 ```text
 TypeScript：0 errors
-Node tests：170 个（1 个跳过）
-插件版本：0.9.96
+Node tests：439 个（438 通过，1 跳过）
+插件版本：0.9.99
 ```
 
 ## 安全边界
@@ -328,9 +418,18 @@ Node tests：170 个（1 个跳过）
 
 ## 版本与发布
 
-- 统一发布页：https://github.com/DJYDN/siyuan-pdf-zotero/releases/tag/v0.9.63
-- 版本说明：[`RELEASE_TAGS.md`](RELEASE_TAGS.md)
+- 最新发布：https://github.com/DJYDN/siyuan-pdf-zotero/releases/latest
 - 变更日志：[`CHANGELOG.md`](CHANGELOG.md)
+- 版本说明：[`RELEASE_TAGS.md`](RELEASE_TAGS.md)
+
+发布流程（推送 tag 后由 GitHub Actions 自动完成）：
+
+1. 更新 `package.json` / `plugin.json` 版本号；
+2. 在 `release-notes/v{版本}.md` 写好发布说明——workflow 会把它作为 Release 正文；
+3. 先推 `main`，确认远端 commit 一致后，再打并推送 `v{版本}` tag；
+4. Actions 校验版本号、跑类型检查与测试、构建，并发布 `package.zip` 为 Latest Release。
+
+思源集市读取的是 `releases/latest/download/package.zip`，因此**只要 Latest Release 带上这个固定名字的附件，集市就会更新**（通常几分钟到几小时；想立即生效可在 设置 → 集市 手动刷新）。
 
 ## 致谢
 
