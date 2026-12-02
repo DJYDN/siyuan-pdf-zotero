@@ -1,0 +1,20 @@
+{
+  "stamp": "2026-11-29T09-27-45",
+  "workspace": "C:/Users/Asus/SiYuan/Dataset",
+  "readOnlyRealWorkspace": true,
+  "steps": [],
+  "files": [
+    "knowledge-index-att-43a634b5-42ac-4fb3-8e6d-84934c8e794b",
+    "knowledge-index-att-8cb4e048-4135-4f20-beff-3d7de091d235",
+    "knowledge-index-att-ab7b2037-2ab8-4294-8194-1d8fa3d25523",
+    "knowledge-index-att-b8b8284a-24c9-4558-9198-243d7318e22d",
+    "knowledge-index-att-c84a5855-3bd9-4622-9969-ca06948d922b",
+    "knowledge-index-att-e9de262e-206d-4f9a-88a0-cb2cc383885e",
+    "knowledge-index-att-ea919b51-15b1-4335-b5b9-22336e127c5a",
+    "knowledge-index-att-f133ff95-3b77-443b-842b-15167582e569",
+    "state-v1"
+  ],
+  "ok": false,
+  "error": "ReferenceError: require is not defined\n    at sha256 (file:///F:/study/VStudio/SiYuanArticleManger/scripts/rehearse-migration.mjs:36:93)\n    at file:///F:/study/VStudio/SiYuanArticleManger/scripts/rehearse-migration.mjs:65:26",
+  "rehearsalDir": "F:\\study\\VStudio\\SiYuanArticleManger\\backup\\t21-rehearsal-2026-11-29T09-27-45"
+}

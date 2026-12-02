@@ -72,12 +72,15 @@ export async function insertCitation(
     style: CitationStyle,
     options: CitationOptions = {},
 ): Promise<CitationRecord | null> {
-    // Default target: the document the user is looking at. The sidebar keeps a
-    // hidden editor instance whose activeElement is the body, so prefer the
-    // visible editor when one exists and fall back to the focused one otherwise.
+    // Default target: the document the user is looking at. Prefer the focused editor when it is
+    // actually laid out; in a split view several editors are visible, and "first visible" is not
+    // necessarily the one the user just activated. Fall back to any visible editor (the sidebar
+    // keeps a hidden editor whose activeElement is the body), then to the active/first editor.
     const editors = getAllEditor();
-    const editor = editors.find(item => item?.protyle?.wysiwyg?.element?.offsetParent)
-        || getActiveEditor()
+    const activeEditor = getActiveEditor();
+    const editor = (activeEditor?.protyle?.wysiwyg?.element?.offsetParent ? activeEditor : null)
+        || editors.find(item => item?.protyle?.wysiwyg?.element?.offsetParent)
+        || activeEditor
         || editors[0];
     if (!editor) {
         showMessage("请先打开一个思源文档，再插入引文");
@@ -372,19 +375,26 @@ export async function deleteCitation(store: Store, citationId: string): Promise<
         return;
     }
     const blocks = await getDocCitationBlocks(record.siyuanDocId);
-    const block = blocks.find(item => item.citationIds.includes(citationId));
-    if (block) {
+    const candidates = blocks.filter(item => item.citationIds.includes(citationId));
+    // The full-text index can lag right after insertion; fall back to the block recorded when the
+    // citation was created so deleting it cannot leave a stale link in the document.
+    if (record.siyuanBlockId && !candidates.some(item => item.blockId === record.siyuanBlockId)) {
+        candidates.push({blockId: record.siyuanBlockId, markdown: "", citationIds: [citationId]});
+    }
+    for (const block of candidates) {
         try {
             const dom = await getBlockDom(block.blockId);
             const parsed = new DOMParser().parseFromString(dom, "text/html");
+            let removed = false;
             for (const span of Array.from(parsed.querySelectorAll<HTMLElement>('[data-href*="/citation?id="]'))) {
                 if (parseCitationIdFromHref(span.dataset.href || "") === citationId) {
                     span.remove();
+                    removed = true;
                 }
             }
-            await updateBlockDom(block.blockId, parsed.body.innerHTML);
+            if (removed) await updateBlockDom(block.blockId, parsed.body.innerHTML);
         } catch {
-            // ignore
+            // ignore individual block failures; continue with the audit record cleanup
         }
     }
     delete store.state.citations[citationId];

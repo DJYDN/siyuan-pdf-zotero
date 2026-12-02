@@ -399,6 +399,7 @@ export function openSettings(host: PluginHost): void {
         <div class="fn__flex" style="gap:8px;margin-bottom:8px">
           <label class="fn__flex" style="flex:1;flex-direction:column;gap:4px"><span>AI 模型 ID（留空 = 思源当前模型）</span><input class="b3-text-field fn__block" data-field="qaModelId" value="${escapeHtml(settings.qaModelId)}" /></label>
           <label class="fn__flex" style="flex:1;flex-direction:column;gap:4px"><span>默认上下文页数（前后）</span><input class="b3-text-field fn__block" data-field="qaContextPages" value="${settings.qaContextPages}" /></label>
+          <label class="fn__flex" style="flex:1;flex-direction:column;gap:4px"><span>模型上下文窗口</span><select class="b3-select fn__block" data-field="qaContextWindow"><option value="4000" ${Number(settings.qaContextWindow) === 4000 ? "selected" : ""}>4K</option><option value="8000" ${Number(settings.qaContextWindow) === 8000 ? "selected" : ""}>8K</option><option value="32000" ${Number(settings.qaContextWindow) === 32000 || !settings.qaContextWindow ? "selected" : ""}>32K（默认）</option><option value="128000" ${Number(settings.qaContextWindow) === 128000 ? "selected" : ""}>128K</option><option value="200000" ${Number(settings.qaContextWindow) === 200000 ? "selected" : ""}>200K+</option></select></label>
         </div>
         <div class="fn__flex" style="gap:8px;margin-bottom:8px">
           <label class="fn__flex" style="flex:1;flex-direction:column;gap:4px"><span>历史保留天数</span><input class="b3-text-field fn__block" data-field="qaHistoryDays" value="${settings.qaHistoryDays}" /></label>
@@ -406,7 +407,19 @@ export function openSettings(host: PluginHost): void {
           <label class="fn__flex" style="flex:1;flex-direction:column;gap:4px"><span>会话列表位置</span><select class="b3-select fn__block" data-field="qaSessionListPlacement"><option value="panel" ${settings.qaSessionListPlacement !== "drawer" ? "selected" : ""}>问答面板内</option><option value="drawer" ${settings.qaSessionListPlacement === "drawer" ? "selected" : ""}>左侧抽屉</option></select></label>
           <label class="fn__flex" style="flex:1;flex-direction:column;gap:4px"><span>知识范围</span><select class="b3-select fn__block" data-field="qaKnowledgeMode"><option value="auto" ${settings.qaKnowledgeMode !== "pdf" ? "selected" : ""}>PDF 优先 + 通用知识</option><option value="pdf" ${settings.qaKnowledgeMode === "pdf" ? "selected" : ""}>仅依据 PDF</option></select></label>
         </div>
-        <div class="pz-help">默认范围：有选区时带选区，否则带当前页及前后文；“问全文”在问答面板中切换。</div>
+        <div class="pz-help">默认范围：有选区时带选区，否则带当前页及前后文；「问全文」在问答面板中切换。上下文窗口用来估算能带多少内容：按模型实际窗口选择，选大了消耗更多 token，选小了可能漏掉结论。</div>
+      </div>
+      <div class="pz-ocr-section">
+        <div class="pz-ocr-section-title">插件独立 AI（可选）</div>
+        <div class="pz-help" style="margin-bottom:8px">填齐地址 + 模型 + Key 后，PDF 问答改用这里的配置；留空则使用思源设置 › AI 中的模型。</div>
+        <div class="fn__flex" style="gap:8px;margin-bottom:8px">
+          <label class="fn__flex" style="flex:2;flex-direction:column;gap:4px"><span>API 地址</span><input class="b3-text-field fn__block" data-field="pluginAiBaseUrl" value="${escapeHtml(settings.pluginAiBaseUrl || "")}" placeholder="https://api.deepseek.com/v1" /></label>
+          <label class="fn__flex" style="flex:1;flex-direction:column;gap:4px"><span>协议</span><select class="b3-select fn__block" data-field="pluginAiProtocol"><option value="openai" ${settings.pluginAiProtocol !== "anthropic" && settings.pluginAiProtocol !== "openai-responses" ? "selected" : ""}>OpenAI 兼容</option><option value="anthropic" ${settings.pluginAiProtocol === "anthropic" ? "selected" : ""}>Anthropic</option><option value="openai-responses" ${settings.pluginAiProtocol === "openai-responses" ? "selected" : ""}>OpenAI Responses</option></select></label>
+        </div>
+        <div class="fn__flex" style="gap:8px">
+          <label class="fn__flex" style="flex:1;flex-direction:column;gap:4px"><span>模型名</span><input class="b3-text-field fn__block" data-field="pluginAiModel" value="${escapeHtml(settings.pluginAiModel || "")}" placeholder="deepseek-chat" /></label>
+          <label class="fn__flex" style="flex:1;flex-direction:column;gap:4px"><span>API Key</span><input class="b3-text-field fn__block" type="password" data-field="pluginAiApiKey" value="${escapeHtml(settings.pluginAiApiKey || "")}" placeholder="sk-..." /></label>
+        </div>
       </div>
       <div class="pz-ocr-section">
         <div class="pz-ocr-section-title">插入笔记的 Q/A 块样式</div>
@@ -444,6 +457,22 @@ export function openSettings(host: PluginHost): void {
   </section>
 
   <section class="pz-settings-page" data-settings-page="advanced">
+    <div class="pz-ocr-section">
+      <div class="pz-ocr-section-title">文献网络 · 收藏数据库</div>
+      <label class="fn__flex" style="flex-direction:column;gap:4px;margin-bottom:6px">
+        <span>目标数据库块 ID</span>
+        <input class="b3-text-field fn__block" data-field="graphCollectDatabaseBlockId" value="${escapeHtml(settings.graphCollectDatabaseBlockId || "")}" placeholder="例如 20240118120201-kldj15t" />
+      </label>
+      <div class="pz-help">在文献网络右栏点「⭐ 收藏到思源」时，把该文献追加为这个数据库的一行。思源没有「新建数据库」的接口，请先手动建好数据库（建议列：名称〔主键〕/ 作者 / 年份 / 来源 / 被引 / DOI / OpenAlex / 摘要），再填入它的块 ID（右键数据库块 → 复制 → ID）。留空则收藏功能不可用。</div>
+    </div>
+    <div class="pz-ocr-section">
+      <div class="pz-ocr-section-title">Semantic Scholar（可选）</div>
+      <label class="fn__flex" style="flex-direction:column;gap:4px;margin-bottom:6px">
+        <span>API Key</span>
+        <input class="b3-text-field fn__block" data-field="semanticScholarApiKey" value="${escapeHtml(settings.semanticScholarApiKey || "")}" placeholder="留空使用共享池（易被限流）" />
+      </label>
+      <div class="pz-help">用于补充 TLDR 一句话摘要与开放获取 PDF 直链。不填也能用，但共享匿名池按 IP 限流（约 100 次 / 5 分钟），文献密集浏览时容易返回 429；免费申请地址 semantic scholar 官网 API 页面。</div>
+    </div>
     <details class="pz-ocr-section">
       <summary class="pz-ocr-section-title">旧版兼容设置</summary>
       <div class="pz-help" style="margin-bottom:8px">仅在旧版共用服务（OCR-Service-Portable）或老配置迁移时需要；独立引擎包无需修改。</div>
@@ -707,6 +736,11 @@ export function openSettings(host: PluginHost): void {
             qaTitle: fieldValue("qaTitle") || "PDF 问答",
             qaModelId: fieldValue("qaModelId"),
             qaContextPages: numberField("qaContextPages", 2, 1, 4),
+            qaContextWindow: numberField("qaContextWindow", 32000, 2000, 400000),
+            pluginAiBaseUrl: fieldValue("pluginAiBaseUrl").trim(),
+            pluginAiApiKey: fieldValue("pluginAiApiKey").trim(),
+            pluginAiModel: fieldValue("pluginAiModel").trim(),
+            pluginAiProtocol: (fieldValue("pluginAiProtocol") || "openai") as Settings["pluginAiProtocol"],
             qaHistoryDays: numberField("qaHistoryDays", 15, 1, 3650),
             qaMaxThreadsPerPdf: numberField("qaMaxThreadsPerPdf", 50, 1, 200),
             qaSessionListPlacement: fieldValue("qaSessionListPlacement") === "drawer" ? "drawer" : "panel",
@@ -727,6 +761,8 @@ export function openSettings(host: PluginHost): void {
             automationModelId: fieldValue("automationModelId"),
             automationMaxChars: numberField("automationMaxChars", 450, 120, 100000),
             automationDebug: checked("automationDebug"),
+            graphCollectDatabaseBlockId: fieldValue("graphCollectDatabaseBlockId").trim(),
+            semanticScholarApiKey: fieldValue("semanticScholarApiKey").trim(),
             readingTrackEnabled: checked("readingTrackEnabled"),
             readingIdleSeconds: numberField("readingIdleSeconds", 120, 10, 1800),
             readingDoneRatio: Math.min(1, Math.max(0.5, numberField("readingDoneRatio", 95, 50, 100) / 100)),

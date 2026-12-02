@@ -1,8 +1,16 @@
 import type {Plugin} from "siyuan";
-import {MATRIX_MIGRATION_BACKUP_KEY, MATRIX_SCHEMA_VERSION, STATE_VERSION, STORAGE_KEY} from "./constants";
+import {KNOWLEDGE_MIGRATION_BACKUP_KEY, MATRIX_MIGRATION_BACKUP_KEY, MATRIX_SCHEMA_VERSION, STATE_VERSION, STORAGE_KEY} from "./constants";
 import {defaultTranslationServices} from "./translation/defaults";
 import {migrateMatrixProject} from "./matrix/model";
 import {normalizeGallerySettings} from "./matrix/gallery";
+import {
+    assignPdfToProject, createKnowledgeProject, downgradeStaleKnowledge, emptyKnowledgeState, KNOWLEDGE_SCHEMA_VERSION,
+    knowledgeInvariantViolations, migrateKnowledgeState, recordProjectReadingEvidence,
+    type KnowledgeFreshnessAudit, type KnowledgeInvariantViolation, type KnowledgeMigrationReport, type KnowledgeState,
+} from "./qa/knowledge";
+import {knowledgeViewKey, normalizeKnowledgeViewState, type KnowledgeViewState} from "./qa/knowledge-view";
+import {normalizePdfKnowledgeIndex, type PdfKnowledgeIndex} from "./qa/project-search";
+import {fileExists, readFileStat} from "./runtime";
 import {normalizeReadingStat} from "./reading/stats";
 import {normalizeEngineMap} from "./ocr/engines";
 import type {
@@ -111,6 +119,7 @@ export function defaultState(): PersistedState {
         qaConversations: {},
         qaThreads: {},
         qaActiveThread: {},
+        knowledge: emptyKnowledgeState(),
         zotero: {
             libraryId: 0,
             dataDir: "",
@@ -153,6 +162,8 @@ export function defaultState(): PersistedState {
             translationMinChars: 2,
             translationTargetLang: "zh-CN",
             translationDefaultTargetLang: "zh-CN",
+            graphCollectDatabaseBlockId: "",
+            semanticScholarApiKey: "",
             translationShowOriginal: true,
             translationActiveServiceId: "translation-bing",
             translationServices: defaultTranslationServices(),
@@ -224,6 +235,11 @@ export function defaultState(): PersistedState {
             qaTitle: "PDF 问答",
             qaModelId: "",
             qaContextPages: 2,
+            qaContextWindow: 32000,
+            pluginAiBaseUrl: "",
+            pluginAiApiKey: "",
+            pluginAiModel: "",
+            pluginAiProtocol: "openai",
             qaHistoryDays: 15,
             qaKnowledgeMode: "auto",
             qaSessionListPlacement: "panel",
@@ -264,7 +280,35 @@ export class Store {
     state: PersistedState = defaultState();
     recoveredFromBackup = "";
     lastBackupAt = 0;
+    /** Last knowledge migration report; diagnostics only, never used as a source of truth. */
+    knowledgeMigration: KnowledgeMigrationReport | null = null;
+    /** Structural violations that already existed when the state was loaded; only new ones block writes. */
+    private knowledgeViolationBaseline = new Set<string>();
     private saving: Promise<unknown> = Promise.resolve();
+    private knowledgeIndexCache = new Map<string, PdfKnowledgeIndex>();
+
+    private knowledgeViolationKeys(knowledge: KnowledgeState): Set<string> {
+        return new Set(knowledgeInvariantViolations(knowledge).map(item => `${item.code}|${item.id}`));
+    }
+
+    private introducedKnowledgeViolations(knowledge: KnowledgeState): KnowledgeInvariantViolation[] {
+        return knowledgeInvariantViolations(knowledge)
+            .filter(item => !this.knowledgeViolationBaseline.has(`${item.code}|${item.id}`));
+    }
+
+    private rememberKnowledgeBaseline(knowledge: KnowledgeState): void {
+        this.knowledgeViolationBaseline = this.knowledgeViolationKeys(knowledge);
+    }
+
+    private rememberKnowledgeIndex(index: PdfKnowledgeIndex): void {
+        this.knowledgeIndexCache.delete(index.attachmentId);
+        this.knowledgeIndexCache.set(index.attachmentId, index);
+        while (this.knowledgeIndexCache.size > 3) {
+            const oldest = this.knowledgeIndexCache.keys().next().value;
+            if (!oldest) break;
+            this.knowledgeIndexCache.delete(oldest);
+        }
+    }
 
     constructor(private readonly plugin: Plugin) {
     }
@@ -284,6 +328,19 @@ export class Store {
             if (needsMatrixMigration) {
                 await this.plugin.saveData(MATRIX_MIGRATION_BACKUP_KEY, rawForMatrix);
             }
+            // Keep the exact legacy knowledge snapshot before normalization can rewrite its shape.
+            // Written once: later loads must not overwrite the original pre-migration copy.
+            const rawKnowledge = rawForMatrix?.knowledge;
+            const knowledgeSchema = rawKnowledge && typeof rawKnowledge === "object"
+                ? Number(rawKnowledge.schema || 0) : 0;
+            if (rawKnowledge && knowledgeSchema < KNOWLEDGE_SCHEMA_VERSION) {
+                try {
+                    const existing = await this.plugin.loadData(KNOWLEDGE_MIGRATION_BACKUP_KEY);
+                    if (!existing) await this.plugin.saveData(KNOWLEDGE_MIGRATION_BACKUP_KEY, rawKnowledge);
+                } catch (error) {
+                    console.warn("[pdf-zotero] knowledge pre-migration backup failed", error);
+                }
+            }
             parsed = this.parseState(raw);
         } catch (error) {
             console.warn("[pdf-zotero] matrix migration failed", error);
@@ -291,6 +348,8 @@ export class Store {
         if (parsed) {
             this.state = parsed;
             await this.writeBackup(raw);
+            await this.auditKnowledgeFreshness().catch(error =>
+                console.warn("[pdf-zotero] knowledge freshness audit failed", error));
             return;
         }
         for (const key of [...BACKUP_KEYS, MATRIX_MIGRATION_BACKUP_KEY]) {
@@ -299,6 +358,7 @@ export class Store {
                 const recovered = this.parseState(backup);
                 if (recovered) {
                     this.state = recovered;
+                    this.rememberKnowledgeBaseline(recovered.knowledge);
                     this.recoveredFromBackup = key;
                     console.warn(`[pdf-zotero] recovered state from ${key}`);
                     await this.plugin.saveData(STORAGE_KEY, this.state);
@@ -392,6 +452,19 @@ export class Store {
         if (Number(raw.version || 0) < 3) {
             settings.displayTextFormat = "text";
         }
+        // Conservative, versioned knowledge migration. Repairs are diagnostics; the legacy values
+        // (including `grounded`) keep their old meaning and nothing here infers semantic support.
+        const knowledgeMigration = migrateKnowledgeState(raw.knowledge);
+        this.knowledgeMigration = knowledgeMigration.report;
+        this.rememberKnowledgeBaseline(knowledgeMigration.state);
+        if (knowledgeMigration.report.repairs.length || knowledgeMigration.report.violations.length) {
+            console.info("[pdf-zotero] knowledge migration", {
+                schemaBefore: knowledgeMigration.report.schemaBefore,
+                schemaAfter: knowledgeMigration.report.schemaAfter,
+                repairs: knowledgeMigration.report.repairs.slice(0, 20),
+                violations: knowledgeMigration.report.violations.slice(0, 20),
+            });
+        }
         return {
             ...base,
             ...raw,
@@ -412,6 +485,7 @@ export class Store {
             qaConversations: raw.qaConversations && typeof raw.qaConversations === "object" ? raw.qaConversations : {},
             qaThreads: migrateQaThreads(raw),
             qaActiveThread: raw.qaActiveThread && typeof raw.qaActiveThread === "object" ? raw.qaActiveThread : {},
+            knowledge: knowledgeMigration.state,
             zotero: {
                 ...base.zotero,
                 ...(raw.zotero || {}),
@@ -437,22 +511,389 @@ export class Store {
         };
     }
 
-    async save(): Promise<void> {
+    /** Persist a prepared knowledge draft without exposing it to an earlier queued save. */
+    async saveKnowledgeCandidate(expectedKnowledge: string, candidate: KnowledgeState): Promise<"saved" | "stale" | "failed" | "invalid"> {
+        const prepared = JSON.parse(JSON.stringify(candidate)) as KnowledgeState;
+        const write = this.saving.then(async (): Promise<"saved" | "stale" | "failed" | "invalid"> => {
+            const current = this.state.knowledge;
+            if (JSON.stringify(current) !== expectedKnowledge) return "stale";
+            // Reject drafts that introduce structural breakage (dangling or cross-project references)
+            // before writing anything; pre-existing legacy violations must not block unrelated edits.
+            const introduced = this.introducedKnowledgeViolations(prepared);
+            if (introduced.length) {
+                console.error("[pdf-zotero] knowledge candidate rejected by integrity contract", introduced.slice(0, 10));
+                return "invalid";
+            }
+            const snapshot = JSON.parse(JSON.stringify({...this.state, knowledge: prepared}));
+            try {
+                const result: any = await this.plugin.saveData(STORAGE_KEY, snapshot);
+                if (result && typeof result.code === "number" && result.code !== 0) {
+                    console.error("[pdf-zotero] knowledge candidate save rejected", result);
+                    return "failed";
+                }
+            } catch (error) {
+                console.error("[pdf-zotero] knowledge candidate save failed", error);
+                return "failed";
+            }
+            if (JSON.stringify(current) !== expectedKnowledge) {
+                // A different writer changed knowledge while the SiYuan write was in flight.
+                // Do not overwrite it with an old AI draft; restore the newer in-memory state on disk.
+                try {
+                    const repair: any = await this.plugin.saveData(STORAGE_KEY, JSON.parse(JSON.stringify(this.state)));
+                    if (repair && typeof repair.code === "number" && repair.code !== 0) {
+                        console.error("[pdf-zotero] knowledge concurrent-write repair rejected", repair);
+                        return "failed";
+                    }
+                } catch (error) {
+                    console.error("[pdf-zotero] knowledge concurrent-write repair failed", error);
+                    return "failed";
+                }
+                return "stale";
+            }
+            Object.assign(current, prepared);
+            this.rememberKnowledgeBaseline(current);
+            return "saved";
+        });
+        this.saving = write.then((): void => {});
+        return write;
+    }
+
+    /** Atomically persist project membership and the QA thread that uses it. */
+    async saveQaProjectSelection(attachmentId: string, choice: {projectId?: string; newProjectName?: string}): Promise<{
+        status: "saved" | "stale" | "failed" | "invalid"; projectId: string;
+    }> {
+        const write = this.saving.then(async () => {
+            const current = this.state;
+            const expected = JSON.stringify({knowledge: current.knowledge, qaThreads: current.qaThreads,
+                qaActiveThread: current.qaActiveThread});
+            const draft = JSON.parse(JSON.stringify(current)) as PersistedState;
+            let projectId = choice.projectId || "";
+            if (choice.newProjectName) projectId = createKnowledgeProject(draft.knowledge, choice.newProjectName).id;
+            if (projectId && !draft.knowledge.projects[projectId]) return {status: "invalid" as const, projectId};
+            if (projectId) assignPdfToProject(draft.knowledge, projectId, attachmentId);
+            else delete draft.knowledge.activeProjectByAttachment[attachmentId];
+            const activeId = draft.qaActiveThread[attachmentId];
+            let active = activeId && draft.qaThreads[activeId]?.attachmentId === attachmentId
+                ? draft.qaThreads[activeId] : Object.values(draft.qaThreads)
+                    .filter(thread => thread.attachmentId === attachmentId)
+                    .sort((a, b) => b.updatedAt - a.updatedAt)[0];
+            if (!active || active.messages.length) {
+                const max = Math.max(1, draft.settings.qaMaxThreadsPerPdf || 50);
+                const existing = Object.values(draft.qaThreads).filter(thread => thread.attachmentId === attachmentId)
+                    .sort((a, b) => Number(Boolean(b.pinned)) - Number(Boolean(a.pinned)) || b.updatedAt - a.updatedAt);
+                for (const thread of existing.slice(max - 1)) delete draft.qaThreads[thread.id];
+                active = {id: newId("qa-thread"), attachmentId, projectId: projectId || undefined,
+                    fingerprint: draft.attachments[attachmentId]?.fingerprint || "", title: "新对话",
+                    createdAt: now(), updatedAt: now(), messages: []};
+                draft.qaThreads[active.id] = active;
+            } else {
+                active.projectId = projectId || undefined;
+                active.updatedAt = now();
+            }
+            draft.qaActiveThread[attachmentId] = active.id;
+            const introduced = this.introducedKnowledgeViolations(draft.knowledge);
+            if (introduced.length) {
+                console.error("[pdf-zotero] project selection rejected by knowledge integrity contract", introduced.slice(0, 10));
+                return {status: "invalid" as const, projectId};
+            }
+            const stillExpected = () => JSON.stringify({knowledge: current.knowledge, qaThreads: current.qaThreads,
+                qaActiveThread: current.qaActiveThread}) === expected;
+            if (!stillExpected()) return {status: "stale" as const, projectId};
+            try {
+                const result: any = await this.plugin.saveData(STORAGE_KEY, draft);
+                if (result && typeof result.code === "number" && result.code !== 0) return {status: "failed" as const, projectId};
+            } catch (error) {
+                console.error("[pdf-zotero] QA project selection save failed", error);
+                return {status: "failed" as const, projectId};
+            }
+            if (!stillExpected()) {
+                try {
+                    const repair: any = await this.plugin.saveData(STORAGE_KEY, JSON.parse(JSON.stringify(current)));
+                    if (repair && typeof repair.code === "number" && repair.code !== 0) return {status: "failed" as const, projectId};
+                } catch (error) {
+                    console.error("[pdf-zotero] QA project selection repair failed", error);
+                    return {status: "failed" as const, projectId};
+                }
+                return {status: "stale" as const, projectId};
+            }
+            Object.assign(current.knowledge, draft.knowledge);
+            for (const key of Object.keys(current.qaThreads)) {
+                if (!draft.qaThreads[key]) delete current.qaThreads[key];
+            }
+            for (const [key, thread] of Object.entries(draft.qaThreads)) {
+                if (current.qaThreads[key]) Object.assign(current.qaThreads[key], thread);
+                else current.qaThreads[key] = thread;
+            }
+            for (const key of Object.keys(current.qaActiveThread)) delete current.qaActiveThread[key];
+            Object.assign(current.qaActiveThread, draft.qaActiveThread);
+            this.rememberKnowledgeBaseline(current.knowledge);
+            return {status: "saved" as const, projectId};
+        });
+        this.saving = write.then((): void => {});
+        return write;
+    }
+
+    /** Save a PDF highlight and its optional project reading evidence as one durable change. */
+    async saveHighlightEvidence(annotation: Annotation): Promise<"saved" | "stale" | "failed" | "invalid"> {
+        const write = this.saving.then(async (): Promise<"saved" | "stale" | "failed" | "invalid"> => {
+            const current = this.state;
+            const expected = JSON.stringify({annotations: current.annotations, knowledge: current.knowledge,
+                qaThreads: current.qaThreads, qaActiveThread: current.qaActiveThread});
+            const draft = JSON.parse(JSON.stringify(current)) as PersistedState;
+            draft.annotations[annotation.id] = JSON.parse(JSON.stringify(annotation)) as Annotation;
+            const threadId = draft.qaActiveThread[annotation.attachmentId] || "";
+            const projectId = threadId ? draft.qaThreads[threadId]?.projectId || ""
+                : draft.knowledge.activeProjectByAttachment[annotation.attachmentId] || "";
+            recordProjectReadingEvidence(draft.knowledge, projectId, annotation.attachmentId, annotation.page,
+                annotation.text, draft.attachments[annotation.attachmentId]?.fingerprint || "");
+            const introduced = this.introducedKnowledgeViolations(draft.knowledge);
+            if (introduced.length) {
+                console.error("[pdf-zotero] highlight evidence rejected by integrity contract", introduced.slice(0, 10));
+                return "invalid";
+            }
+            const stillExpected = () => JSON.stringify({annotations: current.annotations, knowledge: current.knowledge,
+                qaThreads: current.qaThreads, qaActiveThread: current.qaActiveThread}) === expected;
+            if (!stillExpected()) return "stale";
+            try {
+                const result: any = await this.plugin.saveData(STORAGE_KEY, draft);
+                if (result && typeof result.code === "number" && result.code !== 0) return "failed";
+            } catch (error) {
+                console.error("[pdf-zotero] highlight and evidence save failed", error);
+                return "failed";
+            }
+            if (!stillExpected()) {
+                try {
+                    const repair: any = await this.plugin.saveData(STORAGE_KEY, JSON.parse(JSON.stringify(current)));
+                    if (repair && typeof repair.code === "number" && repair.code !== 0) return "failed";
+                } catch (error) {
+                    console.error("[pdf-zotero] highlight concurrent-write repair failed", error);
+                    return "failed";
+                }
+                return "stale";
+            }
+            current.annotations[annotation.id] = annotation;
+            Object.assign(current.knowledge, draft.knowledge);
+            this.rememberKnowledgeBaseline(current.knowledge);
+            return "saved";
+        });
+        this.saving = write.then((): void => {});
+        return write;
+    }
+
+    /** Persist the current state. Returns false when SiYuan rejects the write or throws. */
+    async save(): Promise<boolean> {
         // Serialize writes so a fast sequence of selections cannot persist an older snapshot last.
-        this.saving = this.saving.then(async () => {
+        const write = this.saving.then(async () => {
             try {
                 // The serialized copy is taken at write time, inside the queue, so a save
                 // requested before arriving changes cannot persist a pre-arrival snapshot.
                 const snapshot = JSON.parse(JSON.stringify(this.state));
+                const introduced = this.introducedKnowledgeViolations(snapshot.knowledge);
+                if (introduced.length) {
+                    // A different subsystem mutated knowledge without the draft contract; fail loudly
+                    // instead of persisting broken references.
+                    console.error("[pdf-zotero] save refused: knowledge integrity contract", introduced.slice(0, 10));
+                    return false;
+                }
                 const result: any = await this.plugin.saveData(STORAGE_KEY, snapshot);
                 if (result && typeof result.code === "number" && result.code !== 0) {
                     console.error("[pdf-zotero] saveData returned error", result);
+                    return false;
                 }
+                this.rememberKnowledgeBaseline(this.state.knowledge);
+                return true;
             } catch (e) {
                 console.error("[pdf-zotero] saveData failed", e);
+                return false;
             }
         });
-        await this.saving;
+        this.saving = write.then((): void => {});
+        return write;
+    }
+
+    /** Full-text indexes are rebuildable and stored per PDF, outside the main plugin state. */
+    async loadPdfKnowledgeIndex(attachmentId: string): Promise<PdfKnowledgeIndex | null> {
+        const attachment = this.state.attachments[attachmentId];
+        if (!attachment) return null;
+        try {
+            const index = this.knowledgeIndexCache.get(attachmentId)
+                || normalizePdfKnowledgeIndex(await this.plugin.loadData(`knowledge-index-${attachmentId}`));
+            if (!index || index.attachmentId !== attachmentId || index.fingerprint !== attachment.fingerprint) {
+                this.knowledgeIndexCache.delete(attachmentId); return null;
+            }
+            if (attachment.path && fileExists(attachment.path)) {
+                const stat = await readFileStat(attachment.path);
+                if (index.mtimeMs && stat.mtimeMs && index.mtimeMs !== stat.mtimeMs) {
+                    this.knowledgeIndexCache.delete(attachmentId); return null;
+                }
+            }
+            this.rememberKnowledgeIndex(index);
+            return index;
+        } catch (error) {
+            console.warn("[pdf-zotero] knowledge index load failed", attachmentId, error);
+            return null;
+        }
+    }
+
+    async savePdfKnowledgeIndex(index: PdfKnowledgeIndex): Promise<void> {
+        const normalized = normalizePdfKnowledgeIndex(index);
+        if (!normalized) throw new Error("全文索引不完整，未保存");
+        const result: any = await this.plugin.saveData(`knowledge-index-${index.attachmentId}`, normalized);
+        if (result && typeof result.code === "number" && result.code !== 0) {
+            throw new Error(`全文索引保存失败：${result.msg || result.code}`);
+        }
+        this.rememberKnowledgeIndex(normalized);
+    }
+
+    /** Which PDF attachments are still verifiably current, and which are proven stale. */
+    private async knowledgeAttachmentFreshness(attachmentIds: string[]): Promise<{current: Record<string, string>; stale: string[]}> {
+        const current = await this.knowledgeFingerprints(attachmentIds);
+        const stale: string[] = [];
+        for (const attachmentId of [...new Set(attachmentIds)]) {
+            if (current[attachmentId]) continue;
+            const attachment = this.state.attachments[attachmentId];
+            if (!attachment?.fingerprint) continue; // unknown, not proven stale
+            if (!attachment.path || !fileExists(attachment.path)) continue; // moved/offline: unknown
+            try {
+                const stat = await readFileStat(attachment.path);
+                if (!attachment.mtimeMs || !stat.mtimeMs) continue;
+                if (attachment.mtimeMs !== stat.mtimeMs) stale.push(attachmentId);
+            } catch {
+                // Uncertain: never downgrade on an unreadable file.
+            }
+        }
+        return {current, stale};
+    }
+
+    /**
+     * Page-level check: a quote that no longer exists on its page is stale even when the PDF version
+     * matches. Tolerates whitespace/unicode/extraction differences; only a gross mismatch counts.
+     */
+    private async staleEvidenceByQuote(current: Record<string, string>): Promise<string[]> {
+        const stale: string[] = [];
+        const compact = (value: string): string => String(value || "").normalize("NFKC").replace(/\s+/g, "").toLocaleLowerCase();
+        const quotePresent = (pageText: string, quote: string): boolean => {
+            const hay = compact(pageText);
+            const needle = compact(quote);
+            if (!needle) return true;
+            if (hay.includes(needle)) return true;
+            if (needle.length < 12) return true; // too short to prove absence
+            const shingles: string[] = [];
+            for (let index = 0; index + 6 <= needle.length; index += 3) shingles.push(needle.slice(index, index + 6));
+            const hits = shingles.filter(shingle => hay.includes(shingle)).length;
+            return shingles.length === 0 || hits / shingles.length >= 0.6;
+        };
+        const byAttachment = new Map<string, Array<{id: string; page: number; quote: string}>>();
+        for (const evidence of Object.values(this.state.knowledge.evidence)) {
+            if (evidence.origin !== "pdf" || !evidence.attachmentId || !Number.isInteger(evidence.page)) continue;
+            if (!evidence.fingerprint || current[evidence.attachmentId] !== evidence.fingerprint) continue;
+            if (compact(evidence.quote).length < 12) continue;
+            const list = byAttachment.get(evidence.attachmentId) || [];
+            list.push({id: evidence.id, page: evidence.page!, quote: evidence.quote});
+            byAttachment.set(evidence.attachmentId, list);
+        }
+        for (const [attachmentId, items] of byAttachment) {
+            let index: PdfKnowledgeIndex | null = null;
+            try {
+                index = await this.loadPdfKnowledgeIndex(attachmentId);
+            } catch {
+                index = null;
+            }
+            if (!index) continue; // an unavailable index means "unverified", never "stale"
+            const pages = new Map(index.pages.map(page => [page.page, page.text]));
+            for (const item of items) {
+                const pageText = pages.get(item.page);
+                if (pageText === undefined || !quotePresent(pageText, item.quote)) stale.push(item.id);
+            }
+        }
+        return stale;
+    }
+
+    /**
+     * Persist downgrades for sources that can no longer be trusted. Evidence, nodes and quotes are
+     * never deleted: support links are downgraded to "unreviewed", reviewed relations to "candidate",
+     * formulas get `needsReview`, and every downgrade is recorded in the audit log.
+     */
+    async auditKnowledgeFreshness(): Promise<KnowledgeFreshnessAudit & {status: "unchanged" | "saved" | "failed" | "stale"}> {
+        const empty: KnowledgeFreshnessAudit = {staleEvidence: 0, downgradedSupports: 0, downgradedEdges: 0,
+            flaggedFormulas: 0, retiredDanglingLinks: 0};
+        const attachmentIds = [...new Set(Object.values(this.state.knowledge.evidence)
+            .filter(evidence => evidence.origin === "pdf" && evidence.attachmentId)
+            .map(evidence => evidence.attachmentId as string))];
+        const {current, stale} = await this.knowledgeAttachmentFreshness(attachmentIds);
+        const quoteStale = await this.staleEvidenceByQuote(current).catch((): string[] => []);
+        const draft = JSON.parse(JSON.stringify(this.state.knowledge)) as KnowledgeState;
+        const audit = downgradeStaleKnowledge(draft, {fingerprints: current, staleAttachmentIds: stale,
+            staleEvidenceIds: quoteStale});
+        const changed = audit.retiredDanglingLinks + audit.downgradedSupports + audit.downgradedEdges + audit.flaggedFormulas;
+        if (!changed) return {status: "unchanged", ...audit};
+        const write = this.saving.then(async (): Promise<"saved" | "failed" | "stale"> => {
+            const expected = JSON.stringify(this.state.knowledge);
+            const introduced = this.introducedKnowledgeViolations(draft);
+            if (introduced.length) {
+                console.error("[pdf-zotero] knowledge freshness downgrade rejected", introduced.slice(0, 10));
+                return "failed";
+            }
+            try {
+                const snapshot = JSON.parse(JSON.stringify({...this.state, knowledge: draft}));
+                const result: any = await this.plugin.saveData(STORAGE_KEY, snapshot);
+                if (result && typeof result.code === "number" && result.code !== 0) return "failed";
+            } catch (error) {
+                console.error("[pdf-zotero] knowledge freshness audit save failed", error);
+                return "failed";
+            }
+            if (JSON.stringify(this.state.knowledge) !== expected) return "stale";
+            Object.assign(this.state.knowledge, draft);
+            this.rememberKnowledgeBaseline(this.state.knowledge);
+            return "saved";
+        });
+        this.saving = write.then((): void => {});
+        const status = await write;
+        return {status, ...audit};
+    }
+
+    /** UI-only knowledge view state, stored separately so it never enters the knowledge audit log. */
+    async loadKnowledgeView(projectId: string): Promise<KnowledgeViewState | null> {
+        if (!projectId || !this.state.knowledge.projects[projectId]) return null;
+        try {
+            const value = normalizeKnowledgeViewState(await this.plugin.loadData(knowledgeViewKey(projectId)));
+            if (!value) return null;
+            const belongs = (nodeId?: string): boolean => !nodeId
+                || this.state.knowledge.nodes[nodeId]?.projectId === projectId;
+            if (!belongs(value.focusNodeId)) delete value.focusNodeId;
+            if (!belongs(value.selectedNodeId)) delete value.selectedNodeId;
+            return value;
+        } catch (error) {
+            console.warn("[pdf-zotero] knowledge view load failed", error);
+            return null;
+        }
+    }
+
+    async saveKnowledgeView(projectId: string, view: KnowledgeViewState): Promise<void> {
+        if (!projectId || !this.state.knowledge.projects[projectId]) return;
+        const normalized = normalizeKnowledgeViewState(view);
+        if (!normalized) return;
+        try {
+            await this.plugin.saveData(knowledgeViewKey(projectId), normalized);
+        } catch (error) {
+            console.warn("[pdf-zotero] knowledge view save failed", error);
+        }
+    }
+
+    /** Only expose fingerprints whose local source still matches its last observed mtime. */
+    async knowledgeFingerprints(attachmentIds: string[]): Promise<Record<string, string>> {
+        const entries = await Promise.all([...new Set(attachmentIds)].map(async attachmentId => {
+            const attachment = this.state.attachments[attachmentId];
+            if (!attachment?.fingerprint) return null;
+            if (attachment.path && fileExists(attachment.path)) {
+                try {
+                    const stat = await readFileStat(attachment.path);
+                    if (attachment.mtimeMs && stat.mtimeMs && attachment.mtimeMs !== stat.mtimeMs) return null;
+                } catch { return null; }
+            }
+            return [attachmentId, attachment.fingerprint] as const;
+        }));
+        return Object.fromEntries(entries.filter((entry): entry is readonly [string, string] => Boolean(entry)));
     }
 
     getBook(id: string): Book | undefined {
@@ -695,10 +1136,22 @@ export class Store {
         const threads = this.qaThreadsFor(attachmentId);
         const activeId = this.state.qaActiveThread[attachmentId];
         const active = threads.find(thread => thread.id === activeId);
-        if (active) return active;
+        if (active) {
+            this.syncActiveProjectForThread(attachmentId, active);
+            return active;
+        }
         const fallback = threads[0] || this.qaCreateThread(attachmentId);
         this.state.qaActiveThread[attachmentId] = fallback.id;
+        this.syncActiveProjectForThread(attachmentId, fallback);
         return fallback;
+    }
+
+    private syncActiveProjectForThread(attachmentId: string, thread: QaThread): void {
+        if (thread.projectId && this.state.knowledge.projects[thread.projectId]?.attachmentIds.includes(attachmentId)) {
+            this.state.knowledge.activeProjectByAttachment[attachmentId] = thread.projectId;
+        } else {
+            delete this.state.knowledge.activeProjectByAttachment[attachmentId];
+        }
     }
 
     qaCreateThread(attachmentId: string, title = "新对话"): QaThread {
@@ -712,6 +1165,7 @@ export class Store {
         const thread: QaThread = {
             id: newId("qa-thread"),
             attachmentId,
+            projectId: this.state.knowledge.activeProjectByAttachment[attachmentId] || undefined,
             fingerprint,
             title: title.trim() || "新对话",
             createdAt: now(),
@@ -724,9 +1178,56 @@ export class Store {
     }
 
     setActiveQaThread(attachmentId: string, threadId: string): void {
-        if (this.state.qaThreads[threadId]) {
+        const thread = this.state.qaThreads[threadId];
+        if (thread && thread.attachmentId === attachmentId) {
             this.state.qaActiveThread[attachmentId] = threadId;
+            this.syncActiveProjectForThread(attachmentId, thread);
         }
+    }
+
+    /**
+     * Persist an explicit thread switch together with the derived project mapping. Product UI uses
+     * this transactional path; `setActiveQaThread` remains a synchronous compatibility helper and
+     * only mutates a projection that is re-validated by `save()`.
+     */
+    async saveActiveQaThread(attachmentId: string, threadId: string): Promise<boolean> {
+        const write = this.saving.then(async (): Promise<boolean> => {
+            const current = this.state;
+            const thread = current.qaThreads[threadId];
+            if (!thread || thread.attachmentId !== attachmentId) return false;
+            const expected = JSON.stringify({qaActiveThread: current.qaActiveThread, knowledge: current.knowledge});
+            const draft = JSON.parse(JSON.stringify(current)) as PersistedState;
+            draft.qaActiveThread[attachmentId] = threadId;
+            const projectId = thread.projectId
+                && draft.knowledge.projects[thread.projectId]?.attachmentIds.includes(attachmentId)
+                ? thread.projectId : "";
+            if (projectId) draft.knowledge.activeProjectByAttachment[attachmentId] = projectId;
+            else delete draft.knowledge.activeProjectByAttachment[attachmentId];
+            if (this.introducedKnowledgeViolations(draft.knowledge).length) return false;
+            try {
+                const result: any = await this.plugin.saveData(STORAGE_KEY, draft);
+                if (result && typeof result.code === "number" && result.code !== 0) return false;
+            } catch (error) {
+                console.error("[pdf-zotero] active thread save failed", error);
+                return false;
+            }
+            if (JSON.stringify({qaActiveThread: current.qaActiveThread, knowledge: current.knowledge}) !== expected) {
+                // Another writer changed state while this write was in flight; restore the newer snapshot.
+                try {
+                    await this.plugin.saveData(STORAGE_KEY, JSON.parse(JSON.stringify(current)));
+                } catch (error) {
+                    console.error("[pdf-zotero] active thread repair failed", error);
+                }
+                return false;
+            }
+            current.qaActiveThread[attachmentId] = threadId;
+            if (projectId) current.knowledge.activeProjectByAttachment[attachmentId] = projectId;
+            else delete current.knowledge.activeProjectByAttachment[attachmentId];
+            this.rememberKnowledgeBaseline(current.knowledge);
+            return true;
+        });
+        this.saving = write.then((): void => {});
+        return write;
     }
 
     qaThread(threadId: string): QaThread | undefined {

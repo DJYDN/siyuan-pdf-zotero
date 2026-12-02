@@ -1,0 +1,85 @@
+{
+  "stamp": "2026-11-29T09-28-02",
+  "workspace": "C:/Users/Asus/SiYuan/Dataset",
+  "readOnlyRealWorkspace": true,
+  "steps": [
+    {
+      "name": "pristine",
+      "at": "2026-11-29T09:28:02.588Z",
+      "hash": "dd5c39cb42d0a23d4521db238ea70677da268b0eed22436a23c2d423fa8543ea",
+      "schema": 0,
+      "counts": {
+        "projects": 1,
+        "evidence": 95,
+        "nodes": 55,
+        "edges": 23,
+        "supportLinks": 61,
+        "candidates": 0,
+        "decisions": 0,
+        "trails": 0,
+        "changes": 82,
+        "contentBlocks": 0,
+        "legacyGroundedNodes": 47
+      },
+      "violations": 48
+    },
+    {
+      "name": "migrated",
+      "at": "2026-11-29T09:28:02.886Z",
+      "hash": "4cbacfbdb0415564f8d1882dbd9d13858ec8e703039e47ee7742b46c88ef25ac",
+      "schema": 3,
+      "knowledgeCounts": {
+        "projects": 1,
+        "evidence": 95,
+        "nodes": 55,
+        "supportLinks": 37,
+        "changes": 106
+      },
+      "backups": [
+        "knowledge-migration-backup-v1",
+        "state-backup-1"
+      ]
+    },
+    {
+      "name": "restarted",
+      "at": "2026-11-29T09:28:03.010Z",
+      "schema": 3,
+      "violations": 0,
+      "migrationLegacy": false
+    },
+    {
+      "name": "write-failure",
+      "at": "2026-11-29T09:28:03.236Z",
+      "diskSchema": null,
+      "memorySchema": 3,
+      "diskHashUnchanged": true,
+      "hasPreMigrationKnowledgeBackup": true
+    },
+    {
+      "name": "retry-after-failure",
+      "at": "2026-11-29T09:28:03.462Z",
+      "diskSchema": 3,
+      "supportLinks": 37
+    },
+    {
+      "name": "rollback",
+      "at": "2026-11-29T09:28:03.509Z",
+      "restoredHash": "dd5c39cb42d0a23d4521db238ea70677da268b0eed22436a23c2d423fa8543ea",
+      "matchesPristine": true,
+      "diskSchema": null
+    }
+  ],
+  "files": [
+    "knowledge-index-att-43a634b5-42ac-4fb3-8e6d-84934c8e794b",
+    "knowledge-index-att-8cb4e048-4135-4f20-beff-3d7de091d235",
+    "knowledge-index-att-ab7b2037-2ab8-4294-8194-1d8fa3d25523",
+    "knowledge-index-att-b8b8284a-24c9-4558-9198-243d7318e22d",
+    "knowledge-index-att-c84a5855-3bd9-4622-9969-ca06948d922b",
+    "knowledge-index-att-e9de262e-206d-4f9a-88a0-cb2cc383885e",
+    "knowledge-index-att-ea919b51-15b1-4335-b5b9-22336e127c5a",
+    "knowledge-index-att-f133ff95-3b77-443b-842b-15167582e569",
+    "state-v1"
+  ],
+  "ok": true,
+  "rehearsalDir": "F:\\study\\VStudio\\SiYuanArticleManger\\backup\\t21-rehearsal-2026-11-29T09-28-02"
+}

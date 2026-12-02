@@ -1,6 +1,6 @@
 {
   "name": "siyuan-pdf-zotero",
-  "version": "0.9.96",
+  "version": "0.9.99",
   "private": true,
   "description": "Lightweight SiYuan PDF reader with PDF++ annotations, Zotero citations and CSL bibliographies",
   "license": "MIT",
@@ -9,7 +9,11 @@
     "typecheck": "tsc --noEmit",
     "test": "node scripts/build-tests.mjs && node tests/run-all.mjs",
     "install-plugin": "node scripts/install-plugin.mjs",
-    "test:e2e": "node tests/e2e/run-e2e.mjs"
+    "test:e2e": "node tests/e2e/run-e2e.mjs",
+    "test:quality": "node scripts/build-tests.mjs && node scripts/eval-quality.mjs",
+    "audit:preview": "node scripts/build-tests.mjs && node scripts/preview-freshness-audit.mjs",
+    "rehearse:migration": "node scripts/build-tests.mjs && node scripts/rehearse-migration.mjs",
+    "preflight:e2e": "node scripts/e2e-preflight.mjs"
   },
   "devDependencies": {
     "@types/node": "22.18.12",

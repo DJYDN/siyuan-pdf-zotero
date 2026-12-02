@@ -1,0 +1,73 @@
+{
+  "at": "2026-11-29T11:53:28.106Z",
+  "workspace": "C:/Users/Asus/SiYuan/Dataset",
+  "readOnly": true,
+  "checks": [
+    {
+      "name": "api token",
+      "ok": true,
+      "detail": "conf.json has api.token"
+    },
+    {
+      "name": "SiYuan API",
+      "ok": true,
+      "detail": "HTTP 200 version=3.8.12"
+    },
+    {
+      "name": "installed bundle",
+      "ok": true,
+      "detail": "C:\\Users\\Asus\\SiYuan\\Dataset\\data\\plugins\\siyuan-pdf-zotero"
+    },
+    {
+      "name": "installed matches dist",
+      "ok": true,
+      "detail": "installed=e57c2bd68b2a dist=e57c2bd68b2a"
+    },
+    {
+      "name": "plugin version",
+      "ok": true,
+      "detail": "0.9.99"
+    },
+    {
+      "name": "state schema",
+      "ok": true,
+      "detail": "schema=3"
+    },
+    {
+      "name": "no dangling supports",
+      "ok": true,
+      "detail": "dangling=0"
+    },
+    {
+      "name": "migration backups",
+      "ok": true,
+      "detail": "knowledge-migration-backup-v1,state-backup-1"
+    },
+    {
+      "name": "pre-install backup",
+      "ok": true,
+      "detail": "install-before-20261129-195119"
+    },
+    {
+      "name": "e2e runner",
+      "ok": true,
+      "detail": "tests/e2e/run-e2e.mjs"
+    },
+    {
+      "name": "annotation fixture",
+      "ok": true,
+      "detail": "test-fixtures/knowledge/annotation-cases.json"
+    },
+    {
+      "name": "pre-e2e backup",
+      "ok": true,
+      "detail": "F:\\study\\VStudio\\SiYuanArticleManger\\backup\\pre-e2e-2026-11-29T11-53-28 (12 files, state=8a013666beff)"
+    }
+  ],
+  "ok": true,
+  "backup": {
+    "dir": "F:\\study\\VStudio\\SiYuanArticleManger\\backup\\pre-e2e-2026-11-29T11-53-28",
+    "files": 12,
+    "stateSha256": "8a013666beffaf6232cd92417517caf5dbf7c61721bcb782ec188554de1ffb57"
+  }
+}

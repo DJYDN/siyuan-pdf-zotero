@@ -117,3 +117,129 @@ export async function getBlockKramdown(id: string): Promise<string> {
     const data = await apiPost<any>("/block/getBlockKramdown", {id});
     return data?.kramdown || data?.data?.kramdown || "";
 }
+
+// ---- databases (attribute views) -------------------------------------------------------
+// The kernel exposes no "create database" endpoint, so these helpers only operate on a
+// database the user created by hand. `blockId` is the database block; its avID must be read
+// from the block's kramdown (`data-av-id`), because renderAttributeView needs both.
+
+export interface AttrViewField {
+    id: string;
+    name: string;
+    type: string;
+}
+
+export interface AttrViewRow {
+    id: string;
+    cells: Record<string, any>;
+}
+
+export interface AttrViewSnapshot {
+    avId: string;
+    fields: AttrViewField[];
+    rows: AttrViewRow[];
+}
+
+/** Read the avID that a database block embeds, e.g. `data-av-id="202401...-abc1234"`. */
+export async function getAttrViewId(blockId: string): Promise<string> {
+    const kramdown = await getBlockKramdown(blockId);
+    const match = /data-av-id="([^"]+)"/.exec(kramdown);
+    return match ? match[1] : "";
+}
+
+/** Read a database block's columns and rows (first page is plenty for a collect target). */
+export async function getAttrView(blockId: string, pageSize = 500): Promise<AttrViewSnapshot> {
+    const avId = await getAttrViewId(blockId);
+    if (!avId) throw new Error("block is not a database");
+    const data = await apiPost<any>("/av/renderAttributeView", {
+        id: avId,
+        blockID: blockId,
+        viewID: "",
+        page: 1,
+        pageSize,
+        query: "",
+        groupPaging: {},
+        targetItemID: "",
+        targetGroupID: "",
+        createIfNotExist: false,
+        ignoreRows: false,
+        deferHTTPTemplates: false,
+    });
+    const view = data?.view || {};
+    const fields: AttrViewField[] = (view.columns || []).map((column: any) => ({
+        id: column.id,
+        name: column.name || "",
+        type: column.type || "",
+    }));
+    const rows: AttrViewRow[] = (view.rows || []).map((row: any) => {
+        const cells: Record<string, any> = {};
+        for (const cell of row.cells || []) {
+            cells[cell.id] = cell.value;
+        }
+        return {id: row.id, cells};
+    });
+    return {avId, fields, rows};
+}
+
+/** Append a detached row (it only exists inside the database). */
+export async function addAttrViewBlock(avId: string, blockId: string, content: string): Promise<void> {
+    await apiPost("/av/addAttributeViewBlocks", {
+        avID: avId,
+        blockID: blockId,
+        viewID: "",
+        groupID: "",
+        previousID: "",
+        srcs: [{id: `pz${Date.now()}`, isDetached: true, content}],
+        ignoreDefaultFill: false,
+    });
+}
+
+/** Set one cell. The value shape depends on the column type. */
+export async function setAttrViewBlockAttr(
+    avId: string,
+    blockId: string,
+    itemId: string,
+    keyId: string,
+    value: Record<string, any>,
+): Promise<void> {
+    await apiPost("/av/setAttributeViewBlockAttr", {
+        avID: avId,
+        blockID: blockId,
+        keyID: keyId,
+        itemID: itemId,
+        value,
+        ignoreDefaultFill: false,
+    });
+}
+
+/** Generate a SiYuan node id (14-digit timestamp + 7 alphanumeric), as keyID requires. */
+export function newNodeId(): string {
+    const now = new Date();
+    const pad = (value: number, size = 2) => String(value).padStart(size, "0");
+    const stamp = `${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}`
+        + `${pad(now.getHours())}${pad(now.getMinutes())}${pad(now.getSeconds())}`;
+    const alphabet = "abcdefghijklmnopqrstuvwxyz0123456789";
+    let suffix = "";
+    for (let i = 0; i < 7; i += 1) suffix += alphabet[Math.floor(Math.random() * alphabet.length)];
+    return `${stamp}-${suffix}`;
+}
+
+/**
+ * Add a column to a database. `keyID` must look like a SiYuan node id, and the primary column
+ * (`block`) cannot be added this way.
+ */
+export async function addAttrViewKey(
+    avId: string,
+    keyName: string,
+    keyType: string,
+    previousKeyID = "",
+): Promise<void> {
+    await apiPost("/av/addAttributeViewKey", {
+        avID: avId,
+        keyID: newNodeId(),
+        keyName,
+        keyType,
+        keyIcon: "",
+        previousKeyID,
+    });
+}

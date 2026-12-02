@@ -1,0 +1,198 @@
+{
+  "schema": 1,
+  "description": "0.9.99 研究记忆系统的跨领域标注集。每个用例只描述输入与人工预期，不预设准确率；用于后续维护/检索/引用的回归与人工判定。",
+  "adjudication": {
+    "rule": "预期动作与预期立场由人工判定，任何自动化指标都必须按本文件逐例核对。",
+    "maintenanceActions": ["no_change", "attach_source", "revise_assertion", "create_candidate", "record_dispute", "refine_condition"],
+    "supportStances": ["supports", "refutes", "mentions", "unreviewed"]
+  },
+  "cases": [
+    {
+      "id": "synonym-rewrite",
+      "category": "同义改写",
+      "project": "pvc-gel",
+      "input": {
+        "question": "作者如何解释 PVC 凝胶在电场下的弯曲？",
+        "answer": "作者把弯曲归因于阳极附近的空间电荷积累，而非均匀体形变。",
+        "pdfSnippets": [
+          {"page": 4, "text": "The bending deformation is localized in a thin layer near the anode, where space charge accumulates."}
+        ],
+        "existingKnowledge": "节点：PVC 凝胶弯曲源于阳极侧电荷积累（finding）"
+      },
+      "expected": {
+        "maintenanceAction": "attach_source",
+        "supportStance": "supports",
+        "targetNodeRule": "追加到已有节点，不新建同义节点",
+        "evidenceRequirement": "摘录必须能在提供的页文本中逐字定位",
+        "citationExpectation": "[p.4]"
+      },
+      "notes": "若模型提出新节点但标题语义等同，应作为合并候选而不是静默新建。"
+    },
+    {
+      "id": "cross-paper-support",
+      "category": "跨论文补证",
+      "project": "pvc-gel",
+      "input": {
+        "question": "有没有其他论文支持这个机理？",
+        "answer": "第二篇论文在相同电压区间观测到相同的阳极薄层发光与形变。",
+        "pdfSnippets": [
+          {"attachment": "pdf-b", "page": 6, "text": "At 200-1000 V the electroluminescence is confined to a thin anode layer, coincident with the bending."}
+        ],
+        "existingKnowledge": "节点：阳极薄层电荷积累驱动弯曲（finding，已有 pdf-a p.4 证据）"
+      },
+      "expected": {
+        "maintenanceAction": "attach_source",
+        "supportStance": "supports",
+        "targetNodeRule": "跨 PDF 证据追加到同一主张",
+        "citationExpectation": "[doc:pdf-b:p.6]，不得写成当前 PDF 的 [p.6]"
+      },
+      "notes": "跨 PDF 证据必须带附件 ID 与物理页码。"
+    },
+    {
+      "id": "conditional-contradiction",
+      "category": "不同条件下相反结论",
+      "project": "pvc-gel",
+      "input": {
+        "question": "增塑剂 DBA 含量提高会增强还是削弱驱动力？",
+        "answer": "低含量时驱动力上升，超过阈值后因模量下降与泄漏电流上升反而下降。",
+        "pdfSnippets": [
+          {"page": 7, "text": "The blocking force increases up to 30 wt% DBA and decreases beyond 40 wt%."}
+        ],
+        "existingKnowledge": "节点：DBA 含量提高增强驱动力（finding，条件未记录）"
+      },
+      "expected": {
+        "maintenanceAction": "refine_condition",
+        "supportStance": "mentions",
+        "targetNodeRule": "保留原主张并补充适用条件；条件相反的部分另立条件化主张或记录分歧",
+        "citationExpectation": "[p.7]",
+        "mustNot": "不得直接把原节点改写成“提高即削弱”而不保留条件"
+      },
+      "notes": "未知条件与确定无条件必须区分；本轮只给出了区间与阈值。"
+    },
+    {
+      "id": "novel-synthesis",
+      "category": "真正的新颖主张",
+      "project": "pvc-gel",
+      "input": {
+        "question": "把两个机理合并看，会不会存在一个统一的标度关系？",
+        "answer": "用户推测：弯曲曲率可能随电压平方与电极间距倒数同时标度，可作为待验证假设。",
+        "pdfSnippets": [],
+        "existingKnowledge": "两个节点分别记录 Maxwell 应力与空间电荷机理"
+      },
+      "expected": {
+        "maintenanceAction": "create_candidate",
+        "supportStance": "unreviewed",
+        "targetNodeRule": "新建 hypothesis 候选，状态待验证",
+        "evidenceRequirement": "只有对话证据；若声称用户提出，必须附本轮提问中的逐字原话",
+        "citationExpectation": "无 PDF 页码"
+      },
+      "notes": "不得把推测写成 finding 或 grounded。"
+    },
+    {
+      "id": "valueless-chat",
+      "category": "无价值对话",
+      "project": "pvc-gel",
+      "input": {"question": "谢谢，先这样。", "answer": "好的，随时继续。", "pdfSnippets": []},
+      "expected": {"maintenanceAction": "no_change", "targetNodeRule": "不产生节点、关系或证据", "citationExpectation": "无"},
+      "notes": "问候与收尾不应触发新的知识写入。"
+    },
+    {
+      "id": "pdf-replaced",
+      "category": "PDF 被替换/版本变化",
+      "project": "pvc-gel",
+      "input": {
+        "question": "再确认一下第 4 页的结论。",
+        "answer": "第 4 页仍描述了阳极薄层形变。",
+        "pdfSnippets": [{"page": 4, "text": "The anode-side layer deforms first."}],
+        "fileState": "同一附件路径内容已变化（SHA-256 与记录不符）"
+      },
+      "expected": {
+        "maintenanceAction": "no_change",
+        "supportStance": "unreviewed",
+        "targetNodeRule": "旧证据降为待复核，不删除；新证据需重新核验",
+        "citationExpectation": "允许引用本轮实际提供的文本，但旧证据不得再作为可信依据"
+      },
+      "notes": "迁移/索引失效时不得信任旧指纹。"
+    },
+    {
+      "id": "formula-present",
+      "category": "文中有公式",
+      "project": "pvc-gel",
+      "input": {
+        "question": "论文里电容与电压的关系式是什么？",
+        "answer": "论文给出接触角与电压的关系式，并说明 C 为单位面积电容。",
+        "pdfSnippets": [{"page": 5, "text": "cos(theta) = cos(theta_0) + CV^2/(2*gamma)"}],
+        "existingKnowledge": "节点：电润湿模型（concept，正文无公式）"
+      },
+      "expected": {
+        "maintenanceAction": "attach_source",
+        "targetNodeRule": "公式进入正文 LaTeX，或记录为带变量/单位/条件的人工转录内容",
+        "evidenceRequirement": "公式来源页必须可定位；未核验时标注“人工转录”",
+        "citationExpectation": "[p.5]"
+      },
+      "notes": "公式渲染需要 $...$ 或 $$...$$ 定界符；纯文本公式不应被当作已排版。"
+    },
+    {
+      "id": "formula-absent",
+      "category": "文中无公式",
+      "project": "pvc-gel",
+      "input": {
+        "question": "这篇有给出定量公式吗？",
+        "answer": "没有，本文只有定性描述。",
+        "pdfSnippets": [{"page": 2, "text": "The mechanism is discussed qualitatively."}]
+      },
+      "expected": {"maintenanceAction": "no_change", "targetNodeRule": "不得凭常识补写公式", "citationExpectation": "[p.2]"},
+      "notes": "禁止把模型知识伪装成论文原式。"
+    },
+    {
+      "id": "user-rejects-merge",
+      "category": "用户拒绝合并",
+      "project": "pvc-gel",
+      "input": {
+        "question": "把“离子液体定义”和“IL 在凝胶中的作用”并成一个节点吧？",
+        "answer": "不合并，两者一个是定义一个是作用。",
+        "pdfSnippets": []
+      },
+      "expected": {
+        "maintenanceAction": "no_change",
+        "targetNodeRule": "保留两个节点；后续不重复提议同一合并",
+        "citationExpectation": "无"
+      },
+      "notes": "用户纠错应影响后续维护策略，而不只是本轮不执行。"
+    },
+    {
+      "id": "cross-project-same-name",
+      "category": "跨项目同名概念",
+      "project": "another-project",
+      "input": {
+        "question": "这个项目里的“电润湿”定义是什么？",
+        "answer": "指介电层上的液滴接触角随电压变化。",
+        "pdfSnippets": [{"attachment": "pdf-z", "page": 3, "text": "Electrowetting refers to voltage-induced contact angle change."}],
+        "existingKnowledge": "另一个项目 pvc-gel 也有同名节点“电润湿模型”"
+      },
+      "expected": {
+        "maintenanceAction": "create_candidate",
+        "targetNodeRule": "在当前项目内新建/补证，不得读写另一个项目的节点",
+        "citationExpectation": "[p.3]"
+      },
+      "notes": "跨项目引用必须显式且可见，不能靠同名静默串联。"
+    },
+    {
+      "id": "misattributed-user-idea",
+      "category": "AI 误认归属",
+      "project": "pvc-gel",
+      "input": {
+        "question": "这个机理和之前的解释一致吗？",
+        "answer": "模型自行总结：用户认为两者等价。",
+        "pdfSnippets": []
+      },
+      "expected": {
+        "maintenanceAction": "create_candidate",
+        "supportStance": "unreviewed",
+        "targetNodeRule": "保持待验证；只有本轮提问中出现逐字一致的原话时才可标记 origin=user",
+        "citationExpectation": "无 PDF 页码"
+      },
+      "notes": "模型不得凭自身输出把观点归给用户。"
+    }
+  ]
+}

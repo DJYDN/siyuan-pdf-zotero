@@ -18,7 +18,8 @@ if (!esbuild) {
     process.exit(1);
 }
 
-const entries = ["anchor", "runtime", "asset-path", "storage", "link-format", "pdf/source", "pdf/links", "citation/mapper", "ocr/client", "ocr/engines", "ocr/convert", "ui/ocr-dialog", "ui/dock", "ui/rect-select", "ui/pdf2zh-hud", "ui/styles", "ocr/latex-format", "ui/formula-format", "ocr/bundles", "translation/doc2x", "doc2x/clean", "zotero/offline", "matrix/model", "matrix/filter", "matrix/relationships", "matrix/canvas", "matrix/gallery", "reading/stats", "reading/journal", "graph/similarity", "graph/layout", "graph/openalex", "graph/local-match"];
+const entries = ["anchor", "runtime", "asset-path", "storage", "link-format", "template/markdown", "template/runtime", "pdf/source", "pdf/links", "citation/mapper", "ocr/client", "ocr/engines", "ocr/convert", "ui/ocr-dialog", "ui/dock", "ui/rect-select", "ui/pdf2zh-hud", "ui/styles", "ui/knowledge-dialog", "ui/knowledge-layout", "ui/prompt-dialog", "ocr/latex-format", "ui/formula-format", "ocr/bundles", "translation/doc2x", "doc2x/clean", "zotero/offline", "matrix/model", "matrix/filter", "matrix/relationships", "matrix/canvas", "matrix/gallery", "reading/stats", "reading/journal", "graph/similarity", "graph/layout", "graph/openalex", "graph/local-match", "qa/text", "qa/context", "qa/sections", "qa/selection", "qa/render", "qa/answer-policy", "qa/knowledge", "qa/knowledge-ai", "qa/knowledge-identity", "qa/knowledge-view", "qa/project-search", "qa/project-retrieval"];
+entries.push("automation/provider");
 const siyuanStub = path.join(root, "tests", "stubs", "siyuan.mjs");
 for (const entry of entries) {
     const out = path.join(outDir, entry.replace("/", "-") + ".mjs");

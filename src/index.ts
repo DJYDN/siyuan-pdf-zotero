@@ -333,6 +333,14 @@ export default class PdfZoteroPlugin extends Plugin implements PluginHost {
         this.maybeRunP1E2E();
         this.maybeRunP2E2E();
         this.maybeRunP3E2E();
+        this.maybeRunP4E2E();
+        this.maybeRunP5E2E();
+        this.maybeRunP6E2E();
+        this.maybeRunP7E2E();
+        this.maybeRunP8E2E();
+        this.maybeRunP9E2E();
+        this.maybeRunP10E2E();
+        this.maybeRunP11E2E();
         void runQueuedAssetSweep(this);
         this.maybeRunAutomationE2E();
     }
@@ -390,6 +398,267 @@ export default class PdfZoteroPlugin extends Plugin implements PluginHost {
             testPaths: ["test-fixtures/navigation-p1-", "test-fixtures/sample-paper-e2e-", "test-fixtures/sample-paper.pdf"],
             closeReaderTabs: true,
         });
+    }
+
+    private async maybeRunP11E2E(): Promise<void> {
+        let run = false;
+        try {
+            const flag = await this.loadData("p11-e2e-flag");
+            run = Boolean(flag && flag.run);
+            if (run) { try { await this.removeData("p11-e2e-flag"); } catch {} }
+        } catch { return; }
+        if (!run) return;
+        void (async () => {
+            try {
+                const {runP11E2E} = await import("./e2e-p11");
+                const report = await runP11E2E(this, async progress => { await this.saveReport("p11-e2e-progress", progress); });
+                await this.saveReport("p11-e2e-report", report);
+            } catch (error: any) {
+                await this.saveReport("p11-e2e-report", {ok: false, at: new Date().toISOString(), error: error?.stack || error?.message || String(error)});
+            }
+        })();
+    }
+
+    private async maybeRunP10E2E(): Promise<void> {
+        let run = false;
+        try {
+            const flag = await this.loadData("p10-e2e-flag");
+            run = Boolean(flag && flag.run);
+            if (run) {
+                try {
+                    await this.removeData("p10-e2e-flag");
+                } catch {
+                    // best effort
+                }
+            }
+        } catch {
+            return;
+        }
+        if (!run) return;
+        void (async () => {
+            try {
+                const {runP10E2E} = await import("./e2e-p10");
+                const report = await runP10E2E(this, async progress => {
+                    await this.saveReport("p10-e2e-progress", progress);
+                });
+                await this.cleanupE2EResources(report).catch((): void => undefined);
+                await this.saveReport("p10-e2e-report", report);
+            } catch (error: any) {
+                await this.saveReport("p10-e2e-report", {
+                    ok: false,
+                    at: new Date().toISOString(),
+                    error: error?.stack || error?.message || String(error),
+                });
+            }
+        })();
+    }
+
+    private async maybeRunP9E2E(): Promise<void> {
+        let run = false;
+        try {
+            const flag = await this.loadData("p9-e2e-flag");
+            run = Boolean(flag && flag.run);
+            if (run) {
+                try {
+                    await this.removeData("p9-e2e-flag");
+                } catch {
+                    // best effort
+                }
+            }
+        } catch {
+            return;
+        }
+        if (!run) return;
+        void (async () => {
+            try {
+                const {runP9E2E} = await import("./e2e-p9");
+                const report = await runP9E2E(this, async progress => {
+                    await this.saveReport("p9-e2e-progress", progress);
+                });
+                await this.saveReport("p9-e2e-report", report);
+            } catch (error: any) {
+                await this.saveReport("p9-e2e-report", {
+                    ok: false,
+                    at: new Date().toISOString(),
+                    error: error?.stack || error?.message || String(error),
+                });
+            }
+        })();
+    }
+
+    private async maybeRunP8E2E(): Promise<void> {
+        let run = false;
+        try {
+            const flag = await this.loadData("p8-e2e-flag");
+            run = Boolean(flag && flag.run);
+            if (run) {
+                try {
+                    await this.removeData("p8-e2e-flag");
+                } catch {
+                    // best effort
+                }
+            }
+        } catch {
+            return;
+        }
+        if (!run) return;
+        void (async () => {
+            try {
+                const {runP8E2E} = await import("./e2e-p8");
+                const report = await runP8E2E(this, async progress => {
+                    await this.saveReport("p8-e2e-progress", progress);
+                });
+                await this.saveReport("p8-e2e-report", report);
+            } catch (error: any) {
+                await this.saveReport("p8-e2e-report", {
+                    ok: false,
+                    at: new Date().toISOString(),
+                    error: error?.stack || error?.message || String(error),
+                });
+            }
+        })();
+    }
+
+    private async maybeRunP7E2E(): Promise<void> {
+        let run = false;
+        try {
+            const flag = await this.loadData("p7-e2e-flag");
+            run = Boolean(flag && flag.run);
+            if (run) {
+                try {
+                    await this.removeData("p7-e2e-flag");
+                } catch {
+                    // best effort
+                }
+            }
+        } catch {
+            return;
+        }
+        if (!run) return;
+        void (async () => {
+            try {
+                const {runP7E2E} = await import("./e2e-p7");
+                const report = await runP7E2E(this, async progress => {
+                    await this.saveReport("p7-e2e-progress", progress);
+                });
+                await this.cleanupE2EResources(report).catch((): void => undefined);
+                await this.saveReport("p7-e2e-report", report);
+            } catch (error: any) {
+                await this.saveReport("p7-e2e-report", {
+                    ok: false,
+                    at: new Date().toISOString(),
+                    error: error?.stack || error?.message || String(error),
+                });
+            }
+        })();
+    }
+
+    private async maybeRunP6E2E(): Promise<void> {
+        let run = false;
+        try {
+            const flag = await this.loadData("p6-e2e-flag");
+            run = Boolean(flag && flag.run);
+            if (run) {
+                try {
+                    await this.removeData("p6-e2e-flag");
+                } catch {
+                    // best effort
+                }
+            }
+        } catch {
+            return;
+        }
+        if (!run) {
+            return;
+        }
+        void (async () => {
+            try {
+                const {runP6E2E} = await import("./e2e-p6");
+                const report = await runP6E2E(this, async progress => {
+                    await this.saveReport("p6-e2e-progress", progress);
+                });
+                await this.cleanupE2EResources(report).catch((): void => undefined);
+                await this.saveReport("p6-e2e-report", report);
+            } catch (error: any) {
+                await this.saveReport("p6-e2e-report", {
+                    ok: false,
+                    at: new Date().toISOString(),
+                    error: error?.stack || error?.message || String(error),
+                });
+            }
+        })();
+    }
+
+    private async maybeRunP5E2E(): Promise<void> {
+        let run = false;
+        try {
+            const flag = await this.loadData("p5-e2e-flag");
+            run = Boolean(flag && flag.run);
+            if (run) {
+                try {
+                    await this.removeData("p5-e2e-flag");
+                } catch {
+                    // best effort
+                }
+            }
+        } catch {
+            return;
+        }
+        if (!run) {
+            return;
+        }
+        void (async () => {
+            try {
+                const {runP5E2E} = await import("./e2e-p5");
+                const report = await runP5E2E(this, async progress => {
+                    await this.saveReport("p5-e2e-progress", progress);
+                });
+                await this.cleanupE2EResources(report).catch((): void => undefined);
+                await this.saveReport("p5-e2e-report", report);
+            } catch (error: any) {
+                await this.saveReport("p5-e2e-report", {
+                    ok: false,
+                    at: new Date().toISOString(),
+                    error: error?.stack || error?.message || String(error),
+                });
+            }
+        })();
+    }
+
+    private async maybeRunP4E2E(): Promise<void> {
+        let run = false;
+        try {
+            const flag = await this.loadData("p4-e2e-flag");
+            run = Boolean(flag && flag.run);
+            if (run) {
+                try {
+                    await this.removeData("p4-e2e-flag");
+                } catch {
+                    // best effort
+                }
+            }
+        } catch {
+            return;
+        }
+        if (!run) {
+            return;
+        }
+        void (async () => {
+            try {
+                const {runP4E2E} = await import("./e2e-p4");
+                const report = await runP4E2E(this, async progress => {
+                    await this.saveReport("p4-e2e-progress", progress);
+                });
+                await this.cleanupE2EResources(report).catch((): void => undefined);
+                await this.saveReport("p4-e2e-report", report);
+            } catch (error: any) {
+                await this.saveReport("p4-e2e-report", {
+                    ok: false,
+                    at: new Date().toISOString(),
+                    error: error?.stack || error?.message || String(error),
+                });
+            }
+        })();
     }
 
     private async maybeRunP3E2E(): Promise<void> {
@@ -630,6 +899,16 @@ export default class PdfZoteroPlugin extends Plugin implements PluginHost {
 
     async onunload(): Promise<void> {
         this.unloading = true;
+        // SiYuan keeps custom tab shells across plugin toggles. Remove this plugin's
+        // reader tabs before the next instance restores the saved reader session;
+        // otherwise each hot update leaves the old shell next to a new tab.
+        const openReaders = Array.from(this.readers);
+        const readerTabs = getAllTabs().filter(tab => this.isReaderTab(tab));
+        for (const tab of readerTabs) {
+            try { tab.close(); } catch (error: any) {
+                this.logDebug("reader.unload-tab.close-failed", {tabId: tab.id, message: error?.message || String(error)}, "warn");
+            }
+        }
         window.removeEventListener("beforeunload", this.onBeforeUnload);
         this.eventBus.off("open-siyuan-url-plugin", this.handlePluginUrl);
         this.eventBus.off("ws-main", this.onWsMain);
@@ -656,7 +935,7 @@ export default class PdfZoteroPlugin extends Plugin implements PluginHost {
         this.citationDialogId = "";
         this.attachmentDialog?.destroy();
         this.attachmentDialog = null;
-        await Promise.all(Array.from(this.readers).map(reader => reader.destroyAsync(true)));
+        await Promise.all(openReaders.map(reader => reader.destroyAsync(true)));
         this.readers.clear();
         this.styleElement?.remove();
         this.styleElement = null;
@@ -1523,11 +1802,23 @@ ${attachments.map(item => `<button class="pz-list-item" data-attachment-choice="
         }
     }
 
+    private isReaderTab(tab: ReturnType<typeof getAllTabs>[number]): boolean {
+        const modelType = String((tab.model as any)?.type || "");
+        if (modelType === this.name + TAB_TYPE || modelType === TAB_TYPE) return true;
+        const panel = tab.panelElement as HTMLElement | undefined;
+        return Boolean(panel && (
+            panel.matches?.(".pz-reader,.pz-reader-stale,[data-pz-destroyed='true']")
+            || panel.querySelector?.(".pz-reader,.pz-reader-stale,[data-pz-destroyed='true']")
+        ));
+    }
+
     private async restoreLastReaderWorkspaceOnce(): Promise<void> {
         const staleTabs = getAllTabs().filter(tab => {
             const panel = (tab as any).panelElement as HTMLElement | undefined;
-            return Boolean(panel?.querySelector?.(".pz-reader-stale,[data-pz-destroyed='true']")
-                || (panel?.querySelector?.(".pz-reader") && !panel.querySelector?.(".pz-reader .pz-body")));
+            const liveReader = Array.from(this.readers).some(reader =>
+                panel && reader.rootElement.isConnected
+                && (panel === reader.rootElement || panel.contains(reader.rootElement)));
+            return this.isReaderTab(tab) && !liveReader;
         });
         if (staleTabs.length) {
             this.logDebug("reader.stale-tabs.close", {count: staleTabs.length, tabIds: staleTabs.map(tab => tab.id)});
@@ -1543,7 +1834,7 @@ ${attachments.map(item => `<button class="pz-list-item" data-attachment-choice="
                 await new Promise(resolve => setTimeout(resolve, 80));
             }
         }
-        if (this.readers.size || getAllTabs().some(tab => Boolean((tab as any).panelElement?.querySelector?.(".pz-reader .pz-body")))) {
+        if (this.readers.size || getAllTabs().some(tab => this.isReaderTab(tab))) {
             return;
         }
         const session = this.store.state.readerSession;

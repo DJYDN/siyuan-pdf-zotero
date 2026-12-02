@@ -40,11 +40,11 @@ async function mergeUnchangedBlocks(host: PluginHost, link: any, template: NoteT
         return false;
     }
     const rendered = renderNoteTemplate(host, template, itemKey);
-    if (!rendered.html.trim()) {
+    if (!rendered.markdown.trim()) {
         showMessage(`模板渲染结果为空：${rendered.errors[0] || "未知错误"}`, 5000, "error");
         return false;
     }
-    const temporary = await createDocWithMd(notebookId, `/模板刷新快照-${Date.now()}`, rendered.html);
+    const temporary = await createDocWithMd(notebookId, `/模板刷新快照-${Date.now()}`, rendered.markdown);
     if (!temporary) {
         showMessage("创建模板刷新快照失败", 4000, "error");
         return false;
@@ -96,11 +96,11 @@ export async function refreshTemplateNote(host: PluginHost, itemKey: string, tem
         }
     }
     const rendered = renderNoteTemplate(host, template, itemKey);
-    if (!rendered.html.trim()) {
+    if (!rendered.markdown.trim()) {
         showMessage(`模板渲染结果为空：${rendered.errors[0] || "未知错误"}`, 5000, "error");
         return false;
     }
-    await updateBlockMarkdown(link.docId, rendered.html);
+    await updateBlockMarkdown(link.docId, rendered.markdown);
     link.templateId = template.id;
     link.updatedAt = Date.now();
     link.blocks = await docBlocks(link.docId);
@@ -130,7 +130,7 @@ export async function createNoteFromTemplate(host: PluginHost, itemKey: string, 
         return "";
     }
     const rendered = renderNoteTemplate(host, template, itemKey);
-    if (!rendered.html.trim()) {
+    if (!rendered.markdown.trim()) {
         showMessage(`模板渲染结果为空：${rendered.errors[0] || "未知错误"}`, 5000, "error");
         return "";
     }
@@ -147,7 +147,7 @@ export async function createNoteFromTemplate(host: PluginHost, itemKey: string, 
     const title = noteTitleFromPattern(host.store.state.settings.noteTitlePattern, {year, firstAuthor, shortTitle, title: item.title});
     const folder = host.store.state.settings.noteTemplateFolder.trim().replace(/^\/+|\/+$/g, "");
     const path = `/${folder ? `${folder}/` : ""}${title}`;
-    const docId = await createDocWithMd(notebookId, path, rendered.html);
+    const docId = await createDocWithMd(notebookId, path, rendered.markdown);
     if (!docId) {
         showMessage("创建文献笔记失败", 4000, "error");
         return "";

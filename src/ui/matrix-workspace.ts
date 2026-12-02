@@ -12,6 +12,7 @@ import {syncReadingValues} from "../matrix/reading";
 import {createNoteFromTemplate} from "../template/notes";
 import {openMatrixRow} from "./matrix-row";
 import {openMatrixAI} from "./matrix-ai";
+import {promptText} from "./prompt-dialog";
 import {newId} from "../storage";
 import {loadAttachmentBytes} from "../pdf/source";
 import {openPdfDocument} from "../pdf/pdfjs";
@@ -275,7 +276,7 @@ function rememberZoteroCover(itemKey: string, url: string): void {
 }
 
 /** Render page 1 straight from a cached Zotero attachment, without importing it. */
-async function makeZoteroThumbnail(host: PluginHost, itemKey: string): Promise<string | null> {
+export async function makeZoteroThumbnail(host: PluginHost, itemKey: string): Promise<string | null> {
     const cached = zoteroCoverCache.get(itemKey);
     if (cached) return cached;
     if (zoteroCoverPending.has(itemKey)) return null;
@@ -1099,7 +1100,7 @@ export function openMatrix(host: PluginHost): Dialog {
             renderCanvas();
         };
         for (const nodeEl of Array.from(canvasNodes.querySelectorAll<HTMLElement>(".pz-matrix-canvas-node"))) {
-            nodeEl.addEventListener("pointerdown", event => {
+            nodeEl.addEventListener("pointerdown", async event => {
                 if ((event.target as HTMLElement).closest("button")) return;
                 const node = canvas.nodes.find(item => item.id === nodeEl.dataset.nodeId);
                 if (!node) return;
@@ -1115,9 +1116,9 @@ export function openMatrix(host: PluginHost): Dialog {
                         return;
                     }
                     if (connectFrom !== node.id) {
-                        const kind = (window.prompt("关系类型：citation / contrast / method / conclusion / data / other", "other") || "other") as MatrixCanvasEdge["kind"];
+                        const kind = ((await promptText({title: "关系类型", value: "other", placeholder: "citation / contrast / method / conclusion / data / other"})) || "other") as MatrixCanvasEdge["kind"];
                         const directed = ["citation", "method", "data"].includes(kind);
-                        const label = (window.prompt("关系标签（可留空）", kind) || kind).trim() || kind;
+                        const label = ((await promptText({title: "关系标签（可留空）", value: kind})) || kind).trim() || kind;
                         pushCanvasHistory();
                         canvas.edges.push({id: newId("mxedge"), from: connectFrom, to: node.id, kind, directed, label});
                         project.updatedAt = Date.now();
@@ -1383,13 +1384,13 @@ export function openMatrix(host: PluginHost): Dialog {
             if (closest) openEdgeEditor(canvas, closest);
         });
         for (const hintLine of Array.from(canvasEdges.querySelectorAll<SVGLineElement>("[data-hint-from]"))) {
-            hintLine.addEventListener("click", () => {
+            hintLine.addEventListener("click", async () => {
                 const from = hintLine.dataset.hintFrom || "";
                 const to = hintLine.dataset.hintTo || "";
                 if (!from || !to) return;
-                const kind = (window.prompt("转为正式关系，类型：citation / contrast / method / conclusion / data / other", "other") || "other") as MatrixCanvasEdge["kind"];
+                const kind = ((await promptText({title: "转为正式关系", value: "other", placeholder: "citation / contrast / method / conclusion / data / other"})) || "other") as MatrixCanvasEdge["kind"];
                 const directed = ["citation", "method", "data"].includes(kind);
-                const label = (window.prompt("关系标签（可留空）", kind) || kind).trim() || kind;
+                const label = ((await promptText({title: "关系标签（可留空）", value: kind})) || kind).trim() || kind;
                 pushCanvasHistory();
                 canvas.edges.push({id: newId("mxedge"), from, to, kind, directed, label});
                 project.updatedAt = Date.now();
@@ -2636,7 +2637,7 @@ export function openMatrix(host: PluginHost): Dialog {
         }
     });
     dialog.element.querySelector('[data-act="matrix-save-view"]')?.addEventListener("click", async () => {
-        const name = window.prompt("视图名称", "我的视图");
+        const name = await promptText({title: "保存视图", value: "我的视图", placeholder: "视图名称"});
         if (!name?.trim()) return;
         const view: MatrixView = {
             id: newId("mxview"),
@@ -2672,7 +2673,7 @@ export function openMatrix(host: PluginHost): Dialog {
     dialog.element.querySelector('[data-act="matrix-rename-view"]')?.addEventListener("click", async () => {
         const view = activeView();
         if (!view) { showMessage("请先选择一个已保存视图", 2000); return; }
-        const name = window.prompt("视图名称", view.name);
+        const name = await promptText({title: "重命名视图", value: view.name, placeholder: "视图名称"});
         if (!name?.trim()) return;
         view.name = name.trim();
         project.updatedAt = Date.now();
@@ -2702,8 +2703,8 @@ export function openMatrix(host: PluginHost): Dialog {
         if (!selectedRows.size) { showMessage("请先勾选要填充的行", 2000); return; }
         openMatrixAI(host, project, selectedRows);
     });
-    dialog.element.querySelector('[data-act="matrix-new-project"]')?.addEventListener("click", () => {
-        const name = window.prompt("项目名称", "新的研究项目");
+    dialog.element.querySelector('[data-act="matrix-new-project"]')?.addEventListener("click", async () => {
+        const name = await promptText({title: "新建矩阵项目", value: "新的研究项目", placeholder: "项目名称"});
         if (!name?.trim()) return;
         const next = createMatrixProject(name);
         host.store.state.matrixProjects.push(next);
@@ -2758,9 +2759,9 @@ export function openMatrix(host: PluginHost): Dialog {
         const docId = await createDocWithMd(notebookId, `/${safeName}-${new Date().toISOString().slice(0, 10)}-矩阵`, lines.join("\n"));
         if (docId) showMessage("已导出 SiYuan 表格", 2500);
     });
-    dialog.element.querySelector('[data-act="kanban-edit-columns"]')?.addEventListener("click", () => {
+    dialog.element.querySelector('[data-act="kanban-edit-columns"]')?.addEventListener("click", async () => {
         const view = ensureActiveView();
-        const raw = window.prompt("自定义列，用逗号分隔", (view.customColumns || ["待读", "精读", "已用"]).join(","));
+        const raw = await promptText({title: "自定义列", value: (view.customColumns || ["待读", "精读", "已用"]).join(","), placeholder: "用逗号分隔"});
         if (!raw?.trim()) return;
         view.customColumns = raw.split(",").map(item => item.trim()).filter(Boolean);
         view.customColumnByRow = view.customColumnByRow || {};
@@ -2825,10 +2826,10 @@ export function openMatrix(host: PluginHost): Dialog {
         renderCanvas();
     });
     for (const [act, kind] of [["canvas-add-text", "text"], ["canvas-add-tag", "tag"], ["canvas-add-group", "group"], ["canvas-add-image", "image"], ["canvas-add-pdf", "pdf"]] as const) {
-        dialog.element.querySelector(`[data-act="${act}"]`)?.addEventListener("click", () => {
+        dialog.element.querySelector(`[data-act="${act}"]`)?.addEventListener("click", async () => {
             const view = canvasView();
             const canvas = ensureCanvasNodes(project, view);
-            const text = kind === "pdf" ? window.prompt("输入要关联的文献标题关键字", "") : window.prompt(kind === "text" ? "文本内容" : kind === "tag" ? "标签名称" : kind === "group" ? "分组名称" : "图片地址", "");
+            const text = await promptText({title: kind === "pdf" ? "关联文献" : kind === "text" ? "文本内容" : kind === "tag" ? "标签名称" : kind === "group" ? "分组名称" : "图片地址", placeholder: kind === "pdf" ? "输入要关联的文献标题关键字" : ""});
             if (!text?.trim()) return;
             pushCanvasHistory();
             let rowId = "";

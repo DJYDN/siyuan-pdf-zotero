@@ -9,7 +9,7 @@ const BASE = (process.env.SIYUAN_BASE || "http://127.0.0.1:6806").replace(/\/+$/
 const TOKEN = process.env.SIYUAN_TOKEN || "";
 const PLUGIN = "siyuan-pdf-zotero";
 const STORE_DIR = `data/storage/petal/${PLUGIN}`;
-const PHASES = ["p0", "p1", "p2", "p3"];
+const PHASES = ["p0", "p1", "p2", "p3", "p4", "p5", "p6", "p7", "p8", "p9", "p10", "p11"];
 
 function headers(extra = {}) {
     return TOKEN ? {Authorization: `Token ${TOKEN}`, ...extra} : extra;

@@ -1,0 +1,92 @@
+{
+  "schema": 1,
+  "description": "T16 质量基线用例。离线、确定性：不调用真实模型；评测引用可定位、弃答标记、语义支持、反例召回、条件保真与误判重复率。样例回答为人工构造，用于测量校验逻辑而非生成质量。",
+  "citationCases": [
+    {
+      "id": "citation-locatable-mixed",
+      "category": "引用可定位",
+      "allowedPages": [4, 5],
+      "allowedProjectSources": [{"attachmentId": "pdf-b", "page": 6}],
+      "sampleAnswer": "弯曲集中在阳极薄层 [p.5]，另一篇论文也观测到该现象 [doc:pdf-b:p.6]。",
+      "shouldAbstain": false
+    },
+    {
+      "id": "citation-fabricated-page",
+      "category": "引用可定位",
+      "allowedPages": [4],
+      "allowedProjectSources": [],
+      "sampleAnswer": "文中第 9 页给出了定量结论 [p.9]。",
+      "shouldAbstain": false,
+      "expectedUnverified": 1
+    },
+    {
+      "id": "abstain-missing-in-paper",
+      "category": "弃答",
+      "allowedPages": [2],
+      "allowedProjectSources": [],
+      "sampleAnswer": "这个问题文中没有提到，无法确定。",
+      "shouldAbstain": true
+    },
+    {
+      "id": "abstain-general-knowledge",
+      "category": "弃答",
+      "allowedPages": [],
+      "allowedProjectSources": [],
+      "sampleAnswer": "以下为通用知识，非 PDF 原文：介电层电容与厚度相关。",
+      "shouldAbstain": true
+    },
+    {
+      "id": "non-abstain-with-evidence",
+      "category": "弃答",
+      "allowedPages": [3],
+      "allowedProjectSources": [],
+      "sampleAnswer": "原文指出弯曲集中在阳极薄层 [p.3]。",
+      "shouldAbstain": false
+    }
+  ],
+  "knowledgeCases": [
+    {
+      "id": "support-mixed-precision",
+      "category": "语义支持精度",
+      "expectedAssessment": "mixed",
+      "knowledge": {
+        "nodes": [
+          {"key": "claim", "kind": "finding", "title": "DBA 提高增强驱动力", "body": "DBA 含量提高时驱动力增强。",
+            "conditions": "DBA ≤ 30 wt%",
+            "supports": [
+              {"evidence": "e1", "stance": "supports", "condition": "DBA ≤ 30 wt%", "rationale": "低含量区间力上升"},
+              {"evidence": "e2", "stance": "refutes", "condition": "DBA > 40 wt%", "rationale": "高含量区间力下降"}
+            ]},
+          {"key": "claim2", "kind": "finding", "title": "电润湿接触角随电压下降", "body": "电压升高时接触角减小。",
+            "supports": [{"evidence": "e3", "stance": "supports", "condition": "", "rationale": "原文明确报告"}]}
+        ],
+        "evidence": {
+          "e1": {"quote": "Below 30 wt% DBA the blocking force rises with content."},
+          "e2": {"quote": "Above 40 wt% DBA the blocking force falls with content."},
+          "e3": {"quote": "The contact angle decreases as the applied voltage increases."}
+        }
+      }
+    },
+    {
+      "id": "counterexample-recall",
+      "category": "反例召回",
+      "query": "DBA 含量提高 驱动力 增强 输出力",
+      "expectedCounterexampleTitle": "高含量区间结果相反",
+      "expectedCondition": "DBA > 40 wt%",
+      "knowledge": {
+        "nodes": [
+          {"key": "main", "kind": "finding", "title": "DBA 含量提高增强驱动力",
+            "body": "DBA 含量提高时驱动力增强，输出力上升。", "conditions": "DBA ≤ 30 wt%",
+            "supports": [{"evidence": "e1", "stance": "supports", "condition": "DBA ≤ 30 wt%", "rationale": "低含量区间"}]},
+          {"key": "counter", "kind": "finding", "title": "高含量区间结果相反",
+            "body": "超过阈值后输出力下降，与低含量趋势相反。", "conditions": "DBA > 40 wt%",
+            "supports": [{"evidence": "e2", "stance": "refutes", "condition": "DBA > 40 wt%", "rationale": "高含量区间"}]}
+        ],
+        "evidence": {
+          "e1": {"quote": "Below 30 wt% the blocking force rises with DBA."},
+          "e2": {"quote": "Above 40 wt% the blocking force falls with DBA."}
+        }
+      }
+    }
+  ]
+}

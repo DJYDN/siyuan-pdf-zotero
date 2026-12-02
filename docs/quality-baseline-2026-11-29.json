@@ -1,0 +1,145 @@
+{
+  "label": "0.9.99",
+  "generatedAt": "2026-11-29T09:12:00.091Z",
+  "metrics": {
+    "citationLocatability": 0.75,
+    "fabricatedCitationDetection": 1,
+    "abstentionCorrectness": 1,
+    "citationCasePassRate": 1,
+    "supportPrecision": 1,
+    "counterexampleRecall": 1,
+    "conditionFidelity": 1,
+    "identityAccuracy": 1,
+    "falseDuplicateRate": 0
+  },
+  "cases": [
+    {
+      "id": "citation-locatable-mixed",
+      "metric": "citation/abstention",
+      "status": "pass",
+      "details": {
+        "citations": 2,
+        "found": 2,
+        "unverified": [],
+        "abstained": false,
+        "shouldAbstain": false
+      }
+    },
+    {
+      "id": "citation-fabricated-page",
+      "metric": "citation/abstention",
+      "status": "pass",
+      "details": {
+        "citations": 1,
+        "found": 0,
+        "unverified": [
+          "p.9"
+        ],
+        "abstained": false,
+        "shouldAbstain": false
+      }
+    },
+    {
+      "id": "abstain-missing-in-paper",
+      "metric": "citation/abstention",
+      "status": "pass",
+      "details": {
+        "citations": 0,
+        "found": 0,
+        "unverified": [],
+        "abstained": true,
+        "shouldAbstain": true
+      }
+    },
+    {
+      "id": "abstain-general-knowledge",
+      "metric": "citation/abstention",
+      "status": "pass",
+      "details": {
+        "citations": 0,
+        "found": 0,
+        "unverified": [],
+        "abstained": true,
+        "shouldAbstain": true
+      }
+    },
+    {
+      "id": "non-abstain-with-evidence",
+      "metric": "citation/abstention",
+      "status": "pass",
+      "details": {
+        "citations": 1,
+        "found": 1,
+        "unverified": [],
+        "abstained": false,
+        "shouldAbstain": false
+      }
+    },
+    {
+      "id": "support-mixed-precision",
+      "metric": "support-precision",
+      "status": "pass",
+      "details": {
+        "expected": "mixed",
+        "actual": "mixed"
+      }
+    },
+    {
+      "id": "counterexample-recall",
+      "metric": "counterexample-recall",
+      "status": "pass",
+      "details": {
+        "expected": "高含量区间结果相反",
+        "selection": [
+          {
+            "nodeId": "kn-41f1aaf6-d533-4115-a96b-5b4d614211a3",
+            "title": "DBA 含量提高增强驱动力",
+            "score": 1.915,
+            "channels": [
+              "词面 5/5",
+              "语义候选 synonym",
+              "条件命中 1",
+              "人工支持依据",
+              "当前 PDF"
+            ],
+            "included": true,
+            "reason": "included"
+          },
+          {
+            "nodeId": "kn-68eabad7-c7af-45bd-9ca2-77e3c05fe06c",
+            "title": "高含量区间结果相反",
+            "score": 0.92,
+            "channels": [
+              "词面 2/5",
+              "条件命中 1",
+              "人工反对依据",
+              "当前 PDF"
+            ],
+            "included": true,
+            "reason": "included"
+          }
+        ]
+      }
+    },
+    {
+      "id": "counterexample-recall",
+      "metric": "condition-fidelity",
+      "status": "pass",
+      "details": {
+        "expected": "DBA > 40 wt%"
+      }
+    }
+  ],
+  "errors": [],
+  "delta": {
+    "citationLocatability": 0,
+    "fabricatedCitationDetection": 0,
+    "abstentionCorrectness": 0,
+    "citationCasePassRate": 0,
+    "supportPrecision": 0,
+    "counterexampleRecall": 0,
+    "conditionFidelity": 0,
+    "identityAccuracy": 0,
+    "falseDuplicateRate": 0
+  }
+}

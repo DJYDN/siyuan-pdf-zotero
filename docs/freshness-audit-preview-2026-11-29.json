@@ -1,0 +1,22 @@
+{
+  "generatedAt": "2026-11-29T11:52:11.999Z",
+  "workspace": "C:/Users/Asus/SiYuan/Dataset",
+  "readOnly": true,
+  "indexFiles": 8,
+  "counts": {
+    "evidence": 95,
+    "pdfEvidenceChecked": 90,
+    "staleEvidence": 0,
+    "supportLinks": 37,
+    "nodes": 55,
+    "beforeChanges": 106,
+    "newChanges": 0,
+    "memoryWrites": 2
+  },
+  "downgradeReasons": {},
+  "staleDetails": [],
+  "violations": {
+    "before": 0,
+    "after": 0
+  }
+}

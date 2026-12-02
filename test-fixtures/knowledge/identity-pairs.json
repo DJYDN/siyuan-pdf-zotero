@@ -1,0 +1,138 @@
+{
+  "schema": 1,
+  "description": "基于 T01 标注集类别构造的身份判定标注对。仅用于本地召回分类器的离线评测；不是端到端 AI 重复率指标。",
+  "pairs": [
+    {
+      "id": "synonym-reworded-anode",
+      "category": "同义改写",
+      "expected": "synonym",
+      "proposal": {
+        "title": "PVC凝胶弯曲来源于阳极侧电荷积累",
+        "body": "弯曲变形主要发生在阳极附近薄层，空间电荷积累被认为是驱动力来源。"
+      },
+      "node": {
+        "title": "阳极薄层电荷积累驱动 PVC 凝胶弯曲",
+        "body": "PVC 凝胶的弯曲变形集中在阳极附近的薄层，作者把驱动力归因于该区域的空间电荷积累。"
+      }
+    },
+    {
+      "id": "synonym-cross-paper",
+      "category": "跨论文补证",
+      "expected": "synonym",
+      "proposal": {
+        "title": "阳极薄层电致发光与形变同时出现",
+        "body": "在 200–1000 V 区间，电致发光局限于阳极薄层，并与弯曲同时发生。"
+      },
+      "node": {
+        "title": "阳极薄层的发光与形变同步",
+        "body": "电压升高时阳极薄层先出现电致发光，形变也集中在该薄层并同步发生。"
+      }
+    },
+    {
+      "id": "range-different-dba",
+      "category": "不同条件下相反结论",
+      "expected": "range-different",
+      "proposal": {
+        "title": "DBA 含量提高增强驱动力",
+        "body": "随着 DBA 含量提高，PVC 凝胶的驱动力增强。",
+        "conditions": "DBA > 40 wt%"
+      },
+      "node": {
+        "title": "DBA 含量提高增强驱动力",
+        "body": "随着 DBA 含量提高，PVC 凝胶的驱动力增强。",
+        "conditions": "DBA ≤ 30 wt%"
+      }
+    },
+    {
+      "id": "contradiction-direction",
+      "category": "方向相反",
+      "expected": "contradiction",
+      "proposal": {
+        "title": "DBA 含量提高削弱驱动力",
+        "body": "随着 DBA 含量提高，PVC 凝胶的驱动力减弱，输出力下降。"
+      },
+      "node": {
+        "title": "DBA 含量提高增强驱动力",
+        "body": "随着 DBA 含量提高，PVC 凝胶的驱动力增强，输出力上升。"
+      }
+    },
+    {
+      "id": "unrelated-layout",
+      "category": "无关内容",
+      "expected": "unrelated",
+      "proposal": {
+        "title": "阅读器按 DPR 超采样渲染",
+        "body": "PDF 页面按设备像素比超采样绘制，并同步文本层坐标。"
+      },
+      "node": {
+        "title": "阳极薄层电荷积累驱动 PVC 凝胶弯曲",
+        "body": "弯曲集中在阳极附近薄层，空间电荷积累是驱动力。"
+      }
+    },
+    {
+      "id": "unrelated-definition-vs-effect",
+      "category": "用户拒绝合并（定义与作用）",
+      "expected": "related",
+      "proposal": {
+        "title": "离子液体定义",
+        "body": "离子液体是熔点低于 100 ℃ 的熔盐，由有机阳离子与阴离子组成。"
+      },
+      "node": {
+        "title": "离子液体在凝胶中的作用",
+        "body": "IL 引入载流子并屏蔽阳极电荷积累，改变凝胶的驱动行为。"
+      }
+    },
+    {
+      "id": "related-formula-claim",
+      "category": "文中有公式",
+      "expected": "related",
+      "proposal": {
+        "title": "电润湿接触角关系式",
+        "body": "接触角满足 cosθ = cosθ0 + CV²/(2γ)，其中 C 为单位面积电容。"
+      },
+      "node": {
+        "title": "电润湿模型",
+        "body": "介电层上的液滴接触角随电压变化，电压升高时接触角减小。"
+      }
+    },
+    {
+      "id": "related-new-synthesis",
+      "category": "真正的新颖主张",
+      "expected": "unrelated",
+      "proposal": {
+        "title": "曲率与电压间距的标度假设",
+        "body": "待验证假设：弯曲曲率可能同时随电压平方和电极间距倒数标度。"
+      },
+      "node": {
+        "title": "空间电荷机理",
+        "body": "阳极薄层的空间电荷积累导致局部电场增强，从而驱动形变。"
+      }
+    },
+    {
+      "id": "synonym-pdf-replaced",
+      "category": "PDF 替换",
+      "expected": "synonym",
+      "proposal": {
+        "title": "阳极侧薄层形变",
+        "body": "阳极一侧的薄层先发生形变。"
+      },
+      "node": {
+        "title": "阳极薄层优先形变",
+        "body": "形变首先出现在阳极附近的薄层。"
+      }
+    },
+    {
+      "id": "unrelated-misattributed",
+      "category": "AI 误认归属",
+      "expected": "contradiction",
+      "proposal": {
+        "title": "用户认为两种机理等价",
+        "body": "用户表示 Maxwell 应力与空间电荷两种解释完全等价。"
+      },
+      "node": {
+        "title": "两种机理并不等价",
+        "body": "论文对比了 Maxwell 应力与空间电荷机理，二者适用条件不同。"
+      }
+    }
+  ]
+}

@@ -198,13 +198,23 @@ export async function runP2E2E(plugin: PdfZoteroPlugin, onProgress?: (report: P2
             8000,
         );
         step("doc-activated", {rootID: activeEditor.protyle.block.rootID});
-        setCaretToEnd(activeEditor);
+        const activateDocument = async (): Promise<void> => {
+            // The citation probe opens/uses another document; always bring the target document back
+            // and put the caret in it before inserting, otherwise citations land in the probe document.
+            activateTabByTitle(docTitle);
+            await sleep(250);
+            activeEditor.focus();
+            activeEditor.protyle.wysiwyg?.element?.click();
+            setCaretToEnd(activeEditor);
+            await sleep(150);
+        };
+        await activateDocument();
         const {appendCitationMarkdownProbe, runCitationProbe} = await import("./e2e-probe");
         const markdownProbe = await appendCitationMarkdownProbe();
         step("markdown-probe", markdownProbe);
         const probe = await runCitationProbe(plugin, markdownProbe);
         step("citation-probe", probe);
-        setCaretToEnd(activeEditor);
+        await activateDocument();
         const c1 = await insertCitation(plugin.store, [first.key], "gbt7714", {locator: "12"});
         if (!c1) {
             throw new Error("insert first citation failed");
@@ -223,7 +233,7 @@ export async function runP2E2E(plugin: PdfZoteroPlugin, onProgress?: (report: P2
             sample: kramdown.slice(0, 600),
         });
 
-        setCaretToEnd(editor);
+        await activateDocument();
         const c2 = await insertCitation(plugin.store, [second.key], "gbt7714", {});
         if (!c2) {
             throw new Error("insert second citation failed");

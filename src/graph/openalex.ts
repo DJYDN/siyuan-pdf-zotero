@@ -99,8 +99,46 @@ export async function resolveSeedWork(settings: Settings, input: SeedInput): Pro
     return first;
 }
 
-async function fetchWorksByIds(settings: Settings, ids: string[]): Promise<any[]> {
-    if (!ids.length) return [];
+/**
+ * Extra metadata for collecting a paper into a database. The graph itself only fetches the fields
+ * it needs to draw, so topics/keywords are pulled on demand here instead of widening SELECT for
+ * every node.
+ */
+export async function fetchPaperTopics(settings: Settings, workId: string): Promise<{keywords: string; category: string}> {
+    if (!workId) return {keywords: "", category: ""};
+    try {
+        const work = await request(`/works/${encodeURIComponent(workId)}`, {
+            select: "id,keywords,concepts,primary_topic,topics",
+        }, settings);
+        // Newer OpenAlex uses `keywords` (scored terms); `concepts` is the legacy vocabulary.
+        const keywords: string[] = [];
+        for (const entry of work?.keywords || []) {
+            const label = String(entry?.display_name || entry?.keyword || "").trim();
+            if (label) keywords.push(label);
+        }
+        if (!keywords.length) {
+            for (const entry of work?.concepts || []) {
+                if (Number(entry?.score) >= 0.3) {
+                    const label = String(entry?.display_name || "").trim();
+                    if (label) keywords.push(label);
+                }
+            }
+        }
+        const topic = work?.primary_topic;
+        const category = String(
+            topic?.field?.display_name
+            || topic?.domain?.display_name
+            || work?.primary_topic?.subfield?.display_name
+            || "",
+        ).trim();
+        return {keywords: keywords.slice(0, 8).join("; "), category};
+    } catch {
+        // Collection must still work when OpenAlex is rate limited or offline.
+        return {keywords: "", category: ""};
+    }
+}
+
+async function fetchWorksByIds(settings: Settings, ids: string[]): Promise<any[]> {    if (!ids.length) return [];
     const result = await request("/works", {
         filter: `openalex_id:${ids.join("|")}`,
         "per-page": String(Math.min(100, ids.length)),

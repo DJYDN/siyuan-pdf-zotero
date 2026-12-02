@@ -96,12 +96,26 @@ jobs:
           DISPLAY_NAME="$(node -p "const m = require('./plugin.json').displayName; typeof m === 'string' ? m : m.default")"
           echo "name=${DISPLAY_NAME} v${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
           echo "version=${GITHUB_REF_NAME#v}"                >> "$GITHUB_OUTPUT"
+          # Publish the curated notes as the release body. Without this the release published with an
+          # empty description, which is what happened to earlier tags.
+          NOTES="release-notes/v${GITHUB_REF_NAME#v}.md"
+          if [ -f "$NOTES" ]; then
+            {
+              echo "body<<RELEASE_BODY_EOF"
+              cat "$NOTES"
+              echo "RELEASE_BODY_EOF"
+            } >> "$GITHUB_OUTPUT"
+            echo "release body: $NOTES"
+          else
+            echo "::warning::no release notes at $NOTES, publishing without a body"
+          fi
 
       - name: Publish Latest Release with package.zip
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ github.ref_name }}
           name: ${{ steps.meta.outputs.name }}
+          body: ${{ steps.meta.outputs.body }}
           files: package.zip
           make_latest: true
           overwrite_files: true

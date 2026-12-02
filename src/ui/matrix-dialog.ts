@@ -6,6 +6,7 @@ import {createMatrixProject, rowForZoteroItem} from "../matrix/model";
 import {createNoteFromTemplate} from "../template/notes";
 import {openMatrixRow} from "./matrix-row";
 import {openMatrixAI} from "./matrix-ai";
+import {promptText} from "./prompt-dialog";
 import {newId} from "../storage";
 
 function escapeHtml(text: string): string {
@@ -228,7 +229,7 @@ export function openMatrix(host: PluginHost): Dialog {
             showMessage("请先选择一个已保存视图", 2500);
             return;
         }
-        const name = window.prompt("视图名称", view.name);
+        const name = await promptText({title: "重命名视图", value: view.name, placeholder: "视图名称"});
         if (!name?.trim()) return;
         view.name = name.trim();
         project.updatedAt = Date.now();
@@ -248,8 +249,8 @@ export function openMatrix(host: PluginHost): Dialog {
         renderSortOptions();
         showMessage("已删除视图", 2000);
     });
-    dialog.element.querySelector('[data-act="matrix-save-view"]')?.addEventListener("click", () => {
-        const name = window.prompt("视图名称", "我的视图");
+    dialog.element.querySelector('[data-act="matrix-save-view"]')?.addEventListener("click", async () => {
+        const name = await promptText({title: "保存视图", value: "我的视图", placeholder: "视图名称"});
         if (!name?.trim()) return;
         project.views.push({id: newId("mxview"), name: name.trim(), filter: filter.value, sortColumn: currentSortColumn, sortDirection: currentSortDirection, groupColumn: currentGroupColumn});
         project.updatedAt = Date.now();
@@ -297,8 +298,8 @@ export function openMatrix(host: PluginHost): Dialog {
         }
         openMatrixAI(host, project, selectedRows);
     });
-    dialog.element.querySelector('[data-act="matrix-new-project"]')?.addEventListener("click", () => {
-        const name = window.prompt("项目名称", "新的研究项目");
+    dialog.element.querySelector('[data-act="matrix-new-project"]')?.addEventListener("click", async () => {
+        const name = await promptText({title: "新建矩阵项目", value: "新的研究项目", placeholder: "项目名称"});
         if (!name?.trim()) return;
         const next = createMatrixProject(name);
         host.store.state.matrixProjects.push(next);
@@ -330,13 +331,13 @@ export function openMatrix(host: PluginHost): Dialog {
         renderTable();
         showMessage(`已加入 ${added} 篇文献`, 2500);
     });
-    dialog.element.querySelector('[data-act="matrix-add-column"]')?.addEventListener("click", () => {
-        const name = window.prompt("列名", "");
+    dialog.element.querySelector('[data-act="matrix-add-column"]')?.addEventListener("click", async () => {
+        const name = await promptText({title: "新增列", placeholder: "列名"});
         if (!name?.trim()) return;
-        const typeRaw = window.prompt("列类型：text / longtext / number / rating / select / checkbox / date", "text") || "text";
+        const typeRaw = (await promptText({title: "列类型", value: "text", placeholder: "text / longtext / number / rating / select / checkbox / date"})) || "text";
         const allowed = ["text", "longtext", "number", "rating", "select", "checkbox", "date"];
         const type = allowed.includes(typeRaw.trim()) ? typeRaw.trim() as MatrixColumn["type"] : "text";
-        const options = type === "select" ? (window.prompt("选项，用逗号分隔", "") || "").split(",").map(item => item.trim()).filter(Boolean) : undefined;
+        const options = type === "select" ? ((await promptText({title: "选项", placeholder: "用逗号分隔"})) || "").split(",").map(item => item.trim()).filter(Boolean) : undefined;
         const column: MatrixColumn = {
             id: newId("mxcol"),
             name: name.trim(),

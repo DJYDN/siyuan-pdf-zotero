@@ -1,6 +1,50 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import {annotationHref, normalizeClientRect, parsePluginUrl, rectsFromSelection} from "../../.test-build/anchor.mjs";
+import {annotationHref, mergeClientRects, normalizeClientRect, parsePluginUrl, rectsFromSelection} from "../../.test-build/anchor.mjs";
+
+test("mergeClientRects merges overlapping fragments of one line into one box", () => {
+    // A selection over "α and β" returns a main line box plus a superscript box a few pixels higher;
+    // painted separately their translucent fills stacked into a dark patch.
+    const merged = mergeClientRects([
+        {left: 10, top: 100, width: 30, height: 12},
+        {left: 10, top: 94, width: 8, height: 8},
+        {left: 40, top: 100, width: 60, height: 12},
+    ]);
+    assert.equal(merged.length, 1);
+    assert.deepEqual(merged[0], {left: 10, top: 94, width: 90, height: 18});
+});
+
+test("mergeClientRects keeps separate text lines apart", () => {
+    const merged = mergeClientRects([
+        {left: 10, top: 100, width: 200, height: 12},
+        {left: 10, top: 118, width: 180, height: 12},
+        {left: 10, top: 136, width: 150, height: 12},
+    ]);
+    assert.equal(merged.length, 3);
+    assert.deepEqual(merged.map(rect => rect.top), [100, 118, 136]);
+    assert.deepEqual(merged.map(rect => rect.width), [200, 180, 150]);
+});
+
+test("mergeClientRects keeps distant fragments on one line apart", () => {
+    // Body text plus a right-aligned page number on the same line: merging them would paint one band
+    // across the whole page width.
+    const merged = mergeClientRects([
+        {left: 10, top: 100, width: 120, height: 12},
+        {left: 400, top: 100, width: 20, height: 12},
+    ]);
+    assert.equal(merged.length, 2);
+});
+
+test("mergeClientRects handles empty, degenerate and unsorted input", () => {
+    assert.deepEqual(mergeClientRects([]), []);
+    assert.deepEqual(mergeClientRects(null), []);
+    assert.deepEqual(mergeClientRects([{left: 1, top: 2, width: 0, height: 10}]), []);
+    const merged = mergeClientRects([
+        {left: 50, top: 200, width: 20, height: 10},
+        {left: 10, top: 100, width: 20, height: 10},
+    ]);
+    assert.deepEqual(merged.map(rect => rect.top), [100, 200]);
+});
 
 test("parsePluginUrl accepts this plugin's annotation URL", () => {
     const parsed = parsePluginUrl("siyuan://plugins/siyuan-pdf-zotero/annotation?id=ann-123");

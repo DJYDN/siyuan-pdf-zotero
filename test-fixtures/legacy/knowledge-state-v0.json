@@ -1,0 +1,144 @@
+{
+  "_comment": "0.9.99 之前的旧状态形状（脱敏、最小化）。无 supportLinks、无 schema 版本；含带 contentBlocks 的旧公式与旧 grounded 节点，用于迁移/兼容回归。",
+  "projects": {
+    "kp-legacy": {
+      "id": "kp-legacy",
+      "name": "Legacy 项目",
+      "description": "",
+      "attachmentIds": ["pdf-a", "pdf-b"],
+      "createdAt": 1764000000000,
+      "updatedAt": 1764000000000
+    }
+  },
+  "activeProjectByAttachment": {
+    "pdf-a": "kp-legacy",
+    "pdf-gone": "kp-deleted-project"
+  },
+  "evidence": {
+    "ke-1": {
+      "id": "ke-1",
+      "projectId": "kp-legacy",
+      "origin": "pdf",
+      "attachmentId": "pdf-a",
+      "page": 4,
+      "fingerprint": "legacy-hash-a",
+      "quote": "The bending deformation is localized near the anode.",
+      "createdAt": 1764000000000
+    },
+    "ke-2": {
+      "id": "ke-2",
+      "projectId": "kp-legacy",
+      "origin": "user",
+      "threadId": "thread-legacy",
+      "messageId": "msg-legacy",
+      "quote": "用户认为两条机理可能等价。",
+      "createdAt": 1764000000000
+    }
+  },
+  "nodes": {
+    "kn-grounded": {
+      "id": "kn-grounded",
+      "projectId": "kp-legacy",
+      "kind": "finding",
+      "title": "旧的有依据结论",
+      "body": "弯曲集中在阳极附近。",
+      "status": "grounded",
+      "evidenceIds": ["ke-1"],
+      "locked": false,
+      "createdBy": "ai",
+      "createdAt": 1764000000000,
+      "updatedAt": 1764000000000
+    },
+    "kn-locked": {
+      "id": "kn-locked",
+      "projectId": "kp-legacy",
+      "kind": "method",
+      "title": "用户锁定的方法",
+      "body": "人工整理的方法描述。",
+      "status": "provisional",
+      "evidenceIds": ["ke-1"],
+      "locked": true,
+      "createdBy": "user",
+      "createdAt": 1764000000000,
+      "updatedAt": 1764000000000
+    },
+    "kn-superseded": {
+      "id": "kn-superseded",
+      "projectId": "kp-legacy",
+      "kind": "concept",
+      "title": "已被取代的旧概念",
+      "body": "旧解释。",
+      "status": "superseded",
+      "evidenceIds": ["ke-2"],
+      "locked": false,
+      "createdBy": "ai",
+      "createdAt": 1764000000000,
+      "updatedAt": 1764000000000
+    },
+    "kn-formula": {
+      "id": "kn-formula",
+      "projectId": "kp-legacy",
+      "kind": "concept",
+      "title": "带旧公式块的节点",
+      "body": "接触角随电压变化。",
+      "status": "provisional",
+      "evidenceIds": ["ke-1"],
+      "locked": false,
+      "createdBy": "user",
+      "createdAt": 1764000000000,
+      "updatedAt": 1764000000000,
+      "contentBlocks": [
+        {
+          "id": "kf-legacy",
+          "kind": "formula",
+          "latex": "\\cos\\theta=\\cos\\theta_0+\\frac{CV^2}{2\\gamma}",
+          "variables": "C 为单位面积电容",
+          "conditions": "接触角饱和前",
+          "sourceEvidenceId": "ke-1",
+          "needsReview": false,
+          "createdAt": 1764000000000,
+          "updatedAt": 1764000000000
+        }
+      ]
+    }
+  },
+  "edges": {
+    "ked-1": {
+      "id": "ked-1",
+      "projectId": "kp-legacy",
+      "fromId": "kn-grounded",
+      "toId": "kn-locked",
+      "relation": "supports",
+      "condition": "阳极薄层模型下",
+      "evidenceIds": ["ke-1"],
+      "createdBy": "user",
+      "createdAt": 1764000000000,
+      "updatedAt": 1764000000000
+    }
+  },
+  "changes": [
+    {
+      "id": "kc-1",
+      "projectId": "kp-legacy",
+      "entity": "node",
+      "entityId": "kn-locked",
+      "actor": "user",
+      "before": null,
+      "after": {
+        "id": "kn-locked",
+        "projectId": "kp-legacy",
+        "kind": "method",
+        "title": "用户锁定的方法",
+        "body": "人工整理的方法描述。",
+        "status": "provisional",
+        "evidenceIds": ["ke-1"],
+        "locked": true,
+        "createdBy": "user",
+        "createdAt": 1764000000000,
+        "updatedAt": 1764000000000
+      },
+      "reason": "旧版人工新增",
+      "at": 1764000000000
+    }
+  ]
+}

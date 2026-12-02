@@ -1,6 +1,6 @@
 import {Dialog, showMessage} from "siyuan";
 import {DEFAULT_COLOR, DEFAULT_ZOOM, HIGHLIGHT_COLORS} from "../constants";
-import {annotationHref, normalizeClientRect, pdfPageHref, rectsFromSelection} from "../anchor";
+import {annotationHref, mergeClientRects, normalizeClientRect, pdfPageHref, rectsFromSelection} from "../anchor";
 import {displayTextForScreenshot, formatHrefCopy} from "../link-format";
 import {copyAnnotationFormatted, copyAnnotationQuote, insertAnnotationNote} from "../notes";
 import {
@@ -20,9 +20,18 @@ import {newId} from "../storage";
 import {recordReading} from "../reading/stats";
 import {ReadingTracker} from "../reading/tracker";
 import type {Annotation, DisplayTextFormat, LinkCopyFormat, QaAttachment, QaMessage, QaThread, ReaderOpenData, ScreenshotRegion, SelectionAnchor} from "../types";
+import {contextCharBudget, packContext, queryTerms, scoreText, termIdf, verifyCitations, type ContextChunk} from "../qa/context";
+import {detectSections, sectionForPage, sectionWeight} from "../qa/sections";
+import {makeSelectionAttachment, resolveQaSelection, sameSelectionAttachment, selectionKey, type QaSelectionAttachment} from "../qa/selection";
+import {pageTextFromItems, normalizeSelectionText, selectionSnippet} from "../qa/text";
 import {chatWithSiyuanAIStream} from "../automation/provider";
 import {applyQaBlockTheme} from "../qa/theme";
 import {renderQaMarkdown} from "../qa/render";
+import {formatQaHistory, qaAnswerPolicy, type QaHistoryMessage} from "../qa/answer-policy";
+import {applyKnowledgeDraft, proposeKnowledgeAfterTurn, retrieveProjectMemoryContext, verifyProjectMemoryCitations} from "../qa/knowledge-ai";
+import {retrieveProjectPassages} from "../qa/project-retrieval";
+import {openKnowledgeDialog} from "./knowledge-dialog";
+import {promptText} from "./prompt-dialog";
 import {activeTranslationService} from "../translation/defaults";
 import {translateText} from "../translation/service";
 import {effectiveTargetLang} from "../translation/target-lang";
@@ -38,6 +47,12 @@ import {recognizeWithFallback, type OcrAttempt} from "../ocr/service";
 import {openOcrResultDialog} from "./ocr-dialog";
 
 const clamp = (value: number, min: number, max: number) => Math.min(max, Math.max(min, value));
+
+/** A greeting needs no document scan and no citation; used to skip the full-PDF fallback. */
+function looksLikeGreeting(text: string): boolean {
+    return /^(你好|您好|hi|hello|嗨|在吗|谢谢|thanks|thank you)[！!。.？?\s]*$/i.test(String(text || "").trim());
+}
+
 function qaSessionGroup(timestamp: number): string {
     const date = new Date(Number(timestamp) || Date.now());
     const now = new Date();
@@ -82,6 +97,7 @@ interface HistoryEntry {
 export class PdfReader {
     private pages: RenderedPageInfo[] = [];
     private annotations: Annotation[] = [];
+    private annotationSavePending = false;
     private screenshotRegions: ScreenshotRegion[] = [];
     private outline: OutlineEntry[] = [];
     private pdf: PdfDocument | null = null;
@@ -91,6 +107,51 @@ export class PdfReader {
     private readingTracker: ReadingTracker | null = null;
     private selectedColor = DEFAULT_COLOR;
     private selection: SelectionAnchor | null = null;
+    /**
+     * Passages attached to a Q&A thread, keyed by thread id.
+     *
+     * This used to be a single string on the reader, so a passage attached in one conversation kept
+     * leaking into the next. Keying by thread is what makes "switch conversation" restore the right
+     * attachment instead of inheriting whatever the previous thread had.
+     */
+    private qaSelectionByThread = new Map<string, QaSelectionAttachment>();
+    /**
+     * Threads whose attached passage the user cancelled. While a thread is muted the live PDF
+     * selection must not be used as a fallback either — otherwise × only cleared the banner and the
+     * next question still carried the text.
+     */
+    private qaSelectionMuted = new Set<string>();
+    /**
+     * Identity of the live PDF selection that a previous question already used. The native
+     * selection outlives a send, so this is what keeps a one-shot passage from being re-sent.
+     */
+    private qaConsumedSelection = "";
+    /**
+     * Text highlighted at the moment the right button went down. The browser collapses the
+     * selection before `contextmenu` fires, so this snapshot is what the menu must use.
+     */
+    private lastSelectionSnapshot = "";
+    /**
+     * The selection overlay is frozen while a right-click menu is open: the browser collapses the
+     * native selection on mousedown, which would otherwise wipe the highlight the user just made.
+     */
+    private selectionOverlayFrozen = false;
+    /** Viewport rects of the highlight captured at right-button-down, used to repaint it later. */
+    private lastSelectionRects: Array<{left: number; top: number; width: number; height: number}> = [];
+    /** Cloned range of the highlight, restored when the right-click menu opens. */
+    private lastSelectionRange: Range | null = null;
+    /** Page the highlighted passage actually sits on, so citations are not attributed to the wrong page. */
+    private lastSelectionPage = 0;
+    /** Recent highlight lifecycle events, exposed on the DOM for diagnosing flicker. */
+    private selTrace: string[] = [];
+
+    private traceSelection(step: string): void {
+        this.selTrace.push(`${Math.round(performance.now())}:${step}`);
+        if (this.selTrace.length > 24) this.selTrace.shift();
+        this.element.dataset.pzSelTrace = this.selTrace.join(" | ");
+    }
+    /** Popup shown when right-clicking a text selection. */
+    private selectionAiMenu: HTMLElement | null = null;
     private selectionRect: DOMRect | null = null;
     private translationPopup: HTMLElement | null = null;
     private translationAnchor: {page: number; x: number; y: number; w: number; h: number} | null = null;
@@ -115,8 +176,26 @@ export class PdfReader {
     private liveSelectionOverlay: HTMLElement | null = null;
     private liveSelectionFrame = 0;
     private clearLiveSelection = (): void => {
+        if (this.selectionOverlayFrozen) {
+            this.traceSelection("clear-blocked(frozen)");
+            return;
+        }
+        this.traceSelection("clear");
         this.liveSelectionOverlay?.remove();
         this.liveSelectionOverlay = null;
+    };
+    /** Drop the frozen overlay for real, ignoring the freeze guard. */
+    private unfreezeSelectionOverlay = (): void => {
+        this.traceSelection("unfreeze");
+        this.selectionOverlayFrozen = false;
+        this.lastSelectionRects = [];
+        this.lastSelectionRange = null;
+        this.liveSelectionOverlay?.remove();
+        this.liveSelectionOverlay = null;
+        // The menu only froze the painting; if the passage is still selected, bring its highlight
+        // back. Otherwise closing the menu made a still-selected passage look deselected. Painted
+        // synchronously because rAF is throttled in occluded windows.
+        this.paintLiveSelectionNow();
     };
     private onPagesScrollForSelection = (): void => {
         // The selection overlay uses viewport coordinates. Once the page moves,
@@ -124,15 +203,30 @@ export class PdfReader {
         this.clearLiveSelection();
     };
     private paintLiveSelection = (): void => {
+        // While a right-click menu is open the native selection is collapsed by the browser but the
+        // user still needs to see what they selected, so leave the overlay alone.
+        if (this.selectionOverlayFrozen) {
+            this.traceSelection("paint-blocked(frozen)");
+            return;
+        }
         if (this.liveSelectionFrame) return;
         this.liveSelectionFrame = requestAnimationFrame(() => {
             this.liveSelectionFrame = 0;
+            this.paintLiveSelectionNow();
+        });
+    };
+    /**
+     * Paint the current selection immediately.
+     *
+     * Unfreezing must not wait for an animation frame: a hidden/occluded window throttles rAF, and
+     * the highlight then stayed missing after the context menu closed.
+     */
+    private paintLiveSelectionNow = (): void => {
             const selection = window.getSelection();
             const range = selection?.rangeCount ? selection.getRangeAt(0) : null;
-            const node = range?.commonAncestorContainer;
-            const element = node?.nodeType === Node.ELEMENT_NODE ? node as Element : node?.parentElement;
-            const textLayer = element?.closest?.(".pz-text-layer");
-            if (!range || !textLayer || selection?.isCollapsed || !this.element.contains(textLayer)) {
+            // A selection spanning several lines or pages has its common ancestor above the text
+            // layer, so accept anything rooted inside this reader instead of requiring the layer.
+            if (!range || selection?.isCollapsed || !this.element.contains(range.commonAncestorContainer)) {
                 this.clearLiveSelection();
                 return;
             }
@@ -144,24 +238,16 @@ export class PdfReader {
                 this.liveSelectionOverlay = overlay;
             }
             overlay.innerHTML = "";
-            const page = textLayer.closest<HTMLElement>(".pz-page");
-            const pageRect = page?.getBoundingClientRect();
-            for (const rect of Array.from(range.getClientRects())) {
-                if (!pageRect || rect.width <= 0 || rect.height <= 0) continue;
-                const left = Math.max(rect.left, pageRect.left);
-                const top = Math.max(rect.top, pageRect.top);
-                const right = Math.min(rect.right, pageRect.right);
-                const bottom = Math.min(rect.bottom, pageRect.bottom);
-                if (right <= left || bottom <= top) continue;
+            this.lastSelectionRects = this.measureSelectionRects(selection);
+            for (const rect of this.lastSelectionRects) {
                 const item = document.createElement("div");
                 item.className = "pz-live-selection-rect";
-                item.style.left = `${left}px`;
-                item.style.top = `${top}px`;
-                item.style.width = `${right - left}px`;
-                item.style.height = `${bottom - top}px`;
+                item.style.left = `${rect.left}px`;
+                item.style.top = `${rect.top}px`;
+                item.style.width = `${rect.width}px`;
+                item.style.height = `${rect.height}px`;
                 overlay.append(item);
             }
-        });
     };
     private qaTextMenu: HTMLElement | null = null;
     private closeQaMenuOnPointer = (event: PointerEvent): void => {
@@ -196,6 +282,8 @@ export class PdfReader {
     private zoomGeneration = 0;
     private suppressScrollTrackingUntil = 0;
     private qualityRenderingPages = new Set<number>();
+    /** Page renders in flight; layout normalization must wait for them to land. */
+    private pageRenderInFlight = 0;
     private notePreviewCache = new Map<string, string>();
     private noteMutationObserver: MutationObserver | null = null;
     private noteMutationTimer = 0;
@@ -212,6 +300,8 @@ export class PdfReader {
         if (this.element.ownerDocument.hidden) this.dismissPreview();
     };
     private onSidePanelOutsidePointerDown = (event: PointerEvent): void => {
+        // Right-click opens the selection menu; it must not also close the side panel.
+        if (event.button !== 0) return;
         if (!this.sideElement?.classList.contains("is-open")) return;
         const target = event.target as HTMLElement | null;
         if (!target) return;
@@ -272,7 +362,31 @@ export class PdfReader {
             this.sideElement?.classList.remove("is-open");
             this.hideFloat();
             this.dismissPreview();
+            // A floating Q&A panel belongs to the reader that owns it. Leaving it floating when the
+            // reader loses focus makes it look like a window that never goes away, so fold it back
+            // into the docked column instead.
+            this.dockQaPanel();
+            document.querySelectorAll(".pz-selection-menu, .pz-translation-popup").forEach(element => element.remove());
+            this.unfreezeSelectionOverlay();
+        } else if (this.pdf) {
+            // Becoming visible again may be the first time the container has a real width.
+            this.scheduleLayoutNormalize(this.renderGeneration, 4);
         }
+    }
+
+    /** Return the Q&A panel to its docked column, keeping any conversation state. */
+    private dockQaPanel(): void {
+        if (!this.qaFloating) return;
+        const panel = this.qaPanel;
+        if (!panel) return;
+        this.qaFloating = false;
+        panel.classList.remove("is-floating");
+        panel.style.left = "";
+        panel.style.top = "";
+        panel.style.height = "";
+        const width = Math.max(280, Math.min(720, Number(this.host.store.state.settings.qaPanelWidth) || 360));
+        panel.style.flexBasis = `${width}px`;
+        panel.style.width = `${width}px`;
     }
 
     async revealTarget(
@@ -309,11 +423,10 @@ export class PdfReader {
   <span class="pz-reader-active-dot" aria-hidden="true"></span>
   <span class="pz-title" data-role="title">PDF</span>
   <span class="pz-compact-meta" data-role="compact-meta">p.1</span>
-  <button data-act="outline" class="pz-tool-icon" title="目录" aria-label="目录"><svg viewBox="0 0 24 24"><path d="M4 6h2M4 12h2M4 18h2M9 6h11M9 12h11M9 18h11"/></svg></button>
+  <button data-act="panel" class="pz-tool-icon" title="标注、搜索与反链" aria-label="标注、搜索与反链"><svg viewBox="0 0 24 24"><path d="M4 5h16v14H4zM9 5v14"/></svg></button>
   <button data-act="ocr" class="pz-tool-icon" title="框选区域 OCR 识别公式/文字" aria-label="框选区域 OCR 识别"><svg viewBox="0 0 24 24"><path d="M4 8V4h4M16 4h4v4M20 16v4h-4M8 20H4v-4M9 9h6v6H9zM12 9v6"/></svg></button>
   <button data-act="pdf2zh" class="pz-tool-icon" title="整篇 PDF 翻译" aria-label="整篇 PDF 翻译"><svg viewBox="0 0 24 24"><path d="M4 5h10M9 5v14M4 19h10M16 8h4M18 6v4M16 16h4M18 14v4"/></svg></button>
   <button data-act="qa" class="pz-tool-icon" title="PDF AI 问答" aria-label="PDF AI 问答"><svg viewBox="0 0 24 24"><path d="M4 5h16v11H8l-4 4zM8 9h8M8 12h5"/></svg></button>
-  <button data-act="panel" class="pz-tool-icon" title="标注、搜索与反链" aria-label="标注、搜索与反链"><svg viewBox="0 0 24 24"><path d="M4 5h16v14H4zM9 5v14"/></svg></button>
   <span class="pz-sep"></span>
   <div class="pz-formatbar">
     ${HIGHLIGHT_COLORS.map(color => `<button class="pz-format-color${color.id === "none" ? " is-none" : ""}${this.selectedColor === color.id ? " is-active" : ""}" data-format-color="${color.id}" title="${color.label}" style="--pz-color:${color.value}"></button>`).join("")}
@@ -366,17 +479,23 @@ export class PdfReader {
       <button data-qa-act="close" title="关闭">×</button>
     </div>
   </div>
+  <div class="pz-qa-project-bar">
+    <span>研究项目</span><select data-role="qa-project"><option value="">本会话不使用项目记忆</option></select>
+    <button type="button" data-qa-act="new-project" title="新建研究项目">＋</button>
+    <button type="button" data-qa-act="knowledge-graph" title="查看与维护当前项目知识图谱">知识图谱</button>
+  </div>
   <div class="pz-qa-session-list" data-role="qa-sessions" hidden></div>
   <div class="pz-qa-turn-rail" data-role="qa-turn-rail" hidden></div>
   <div class="pz-qa-messages" data-role="qa-messages"></div>
   <div class="pz-qa-attachments" data-role="qa-attachments"></div>
+  <div class="pz-qa-selection" data-role="qa-selection" hidden></div>
   <div class="pz-qa-composer">
     <textarea data-role="qa-input" placeholder="针对这篇 PDF 提问，Enter 发送，Shift+Enter 换行"></textarea>
     <div class="pz-qa-composer-actions">
       <button data-qa-act="attach">附件</button>
       <select data-role="qa-mode">
         <option value="auto">选区/当前页 + 上下文</option>
-        <option value="full">问全文</option>
+        <option value="full">问全文（选区同样会带上）</option>
       </select>
       <button data-qa-act="send" class="pz-primary">发送</button>
     </div>
@@ -476,10 +595,125 @@ export class PdfReader {
         this.element.innerHTML = "";
     }
 
+    /**
+     * Snapshot the highlighted text when the right button goes down.
+     * Chromium collapses the selection before `contextmenu` fires, so by the time the menu handler
+     * runs `getSelection()` is already empty; this runs first and keeps the text.
+     */
+    private readonly captureRightClickSelection = (event: MouseEvent): void => {
+        if (event.button !== 2) return;
+        if (!this.element.isConnected || !this.element.contains(event.target as Node)) return;
+        const selection = window.getSelection();
+        // Fall back to the anchor captured on mouseup: if anything already collapsed the native
+        // selection before this listener ran, the passage the user right-clicked is still known.
+        const text = selection?.toString().trim() || this.selection?.text?.trim() || "";
+        if (!text) return;
+        // Never call preventDefault() here: in Chromium it also suppresses the following contextmenu
+        // event, which made the menu disappear entirely. Clone the range instead and restore it when
+        // the menu opens, which brings the highlight back without blocking the click.
+        if (selection?.rangeCount) {
+            try {
+                const range = selection.getRangeAt(0);
+                this.lastSelectionRange = range.cloneRange();
+                // Remember the real page: the context builder used to attribute the passage to the
+                // currently visible page, which made the AI cite the wrong location.
+                const node = range.commonAncestorContainer;
+                const element = node.nodeType === Node.ELEMENT_NODE ? node as Element : node.parentElement;
+                const pageEl = element?.closest?.(".pz-page");
+                this.lastSelectionPage = Number(pageEl?.getAttribute("data-page") || 0) || 0;
+            } catch {
+                this.lastSelectionRange = null;
+            }
+        }
+        this.lastSelectionSnapshot = text;
+        // Record the highlight geometry now: mousedown collapses the native selection, so the rects
+        // are unrecoverable once `contextmenu` fires. The menu repaints from these.
+        this.lastSelectionRects = this.measureSelectionRects(selection);
+        this.traceSelection(`rclick(text=${text.length},rects=${this.lastSelectionRects.length})`);
+        if (!this.lastSelectionRects.length) {
+            // Fallback: the anchor captured on mouseup stores normalized rects, which can be mapped
+            // back through the page box even if the live range is no longer measurable.
+            const anchor = this.selection;
+            const page = anchor ? this.pagesElement.querySelector<HTMLElement>(`.pz-page[data-page="${anchor.page}"]`) : null;
+            const box = page?.getBoundingClientRect();
+            if (anchor && box && anchor.rects?.length) {
+                this.lastSelectionRects = mergeClientRects(anchor.rects.map(rect => ({
+                    left: box.left + rect.x * box.width,
+                    top: box.top + rect.y * box.height,
+                    width: rect.w * box.width,
+                    height: rect.h * box.height,
+                })));
+            }
+        }
+        this.selectionOverlayFrozen = true;
+        this.element.dataset.pzRightClickProbe = JSON.stringify({
+            at: Date.now(),
+            textLength: text.length,
+            rects: this.lastSelectionRects.length,
+        });
+    };
+
+    /** Client rects of the current highlight, clipped to the page box; empty when unusable. */
+    private measureSelectionRects(selection: Selection | null): Array<{left: number; top: number; width: number; height: number}> {
+        const range = selection?.rangeCount ? selection.getRangeAt(0) : null;
+        if (!range) return [];
+        // Do not require the common ancestor to sit inside a single text layer: a selection that
+        // spans lines or pages has an ancestor further up the tree, and rejecting it left the
+        // highlight empty. Only the rects matter here, so clamp them to the page boxes instead.
+        const pageRects = Array.from(this.pagesElement.querySelectorAll<HTMLElement>(".pz-page"))
+            .map(page => page.getBoundingClientRect())
+            .filter(box => box.width > 0 && box.height > 0);
+        const out: Array<{left: number; top: number; width: number; height: number}> = [];
+        for (const rect of Array.from(range.getClientRects())) {
+            if (rect.width <= 0 || rect.height <= 0) continue;
+            // Clip to whichever page box the rect actually falls in.
+            const pageRect = pageRects.find(box => rect.bottom > box.top && rect.top < box.bottom && rect.right > box.left && rect.left < box.right);
+            const left = pageRect ? Math.max(rect.left, pageRect.left) : rect.left;
+            const top = pageRect ? Math.max(rect.top, pageRect.top) : rect.top;
+            const right = pageRect ? Math.min(rect.right, pageRect.right) : rect.right;
+            const bottom = pageRect ? Math.min(rect.bottom, pageRect.bottom) : rect.bottom;
+            if (right <= left || bottom <= top) continue;
+            out.push({left, top, width: right - left, height: bottom - top});
+        }
+        // One box per text line: overlapping fragment rects (superscripts, formulas) would otherwise
+        // stack their translucent fill and paint dark blotches inside the highlight.
+        return mergeClientRects(out);
+    }
+
+    /**
+     * Draw the highlight from the saved rects. Used while a right-click menu is open, once the
+     * browser has already collapsed the real selection.
+     */
+    private paintFrozenSelection(): void {
+        this.traceSelection(`paintFrozen(rects=${this.lastSelectionRects.length})`);
+        if (!this.lastSelectionRects.length) return;
+        let overlay = this.liveSelectionOverlay;
+        if (!overlay || !overlay.isConnected) {
+            overlay = document.createElement("div");
+            overlay.className = "pz-live-selection";
+            document.body.append(overlay);
+            this.liveSelectionOverlay = overlay;
+        }
+        overlay.innerHTML = "";
+        for (const rect of this.lastSelectionRects) {
+            const item = document.createElement("div");
+            item.className = "pz-live-selection-rect";
+            item.style.left = `${rect.left}px`;
+            item.style.top = `${rect.top}px`;
+            item.style.width = `${rect.width}px`;
+            item.style.height = `${rect.height}px`;
+            overlay.append(item);
+        }
+    }
+
     private bindEvents(): void {
         this.element.ownerDocument.addEventListener("pointerdown", this.dismissPreview, true);
         this.element.ownerDocument.addEventListener("pointerdown", this.onSidePanelOutsidePointerDown, true);
         this.element.ownerDocument.addEventListener("selectionchange", this.paintLiveSelection);
+        // Snapshot the highlight on right-button down at document level: the browser collapses the
+        // selection before `contextmenu`, and a listener on the pages container can be bypassed by
+        // whatever layer actually holds the text.
+        this.element.ownerDocument.addEventListener("mousedown", this.captureRightClickSelection, true);
         this.pagesElement.addEventListener("scroll", this.onPagesScrollForSelection, {passive: true});
         this.element.ownerDocument.addEventListener("visibilitychange", this.dismissPreviewWhenHidden);
         window.addEventListener("blur", this.dismissPreview);
@@ -542,7 +776,7 @@ export class PdfReader {
             // Read the selection synchronously: hidden/occluded Electron windows throttle timers.
             this.captureSelection();
         });
-        this.pagesElement.addEventListener("mousedown", () => {
+        this.pagesElement.addEventListener("mousedown", (event) => {
             if (!this.screenshot?.isActive()) {
                 this.hideFloat();
             }
@@ -772,8 +1006,7 @@ export class PdfReader {
         this.pushHistory(this.currentPage);
     }
 
-    private async renderAll(priorityPage = 1): Promise<void> {
-        if (!this.pdf) {
+    private async renderAll(priorityPage = 1): Promise<void> {        if (!this.pdf) {
             return;
         }
         const pdf = this.pdf;
@@ -805,6 +1038,7 @@ export class PdfReader {
             this.pagesElement.append(element);
         }
         await this.renderProgressivePage(priorityPage, generation);
+        this.scheduleLayoutNormalize(generation);
         this.updateZoomLabel();
         const remaining = Array.from({length: pdf.numPages}, (_, index) => index + 1)
             .filter(page => page !== priorityPage)
@@ -812,8 +1046,31 @@ export class PdfReader {
         this.scheduleProgressivePages(remaining, generation);
     }
 
-    private scheduleProgressivePages(queue: number[], generation: number): void {
-        window.clearTimeout(this.progressiveRenderTimer);
+    /**
+     * Retry a full layout normalization until the pages container actually has a width.
+     *
+     * Pages can start rendering before the reader tab is laid out; at that point width-fit scales
+     * collapse to the 0.5 floor and pages with different intrinsic sizes end up different widths.
+     * This runs once the container is measurable so every page gets the same width again.
+     */
+    private scheduleLayoutNormalize(generation: number, attempts = 10): void {
+        const attempt = (remaining: number): void => {
+            if (this.destroyed || generation !== this.renderGeneration) return;
+            if (this.pageRenderInFlight > 0) {
+                // A page render is still in flight; resizing now would race with its replacement.
+                if (remaining > 0) window.setTimeout(() => attempt(remaining - 1), 160);
+                return;
+            }
+            if (this.viewMode !== "custom" && this.pagesElement.clientWidth >= 200) {
+                void this.applyViewMode(false);
+                return;
+            }
+            if (remaining > 0) window.setTimeout(() => attempt(remaining - 1), 160);
+        };
+        window.setTimeout(() => attempt(attempts), 120);
+    }
+
+    private scheduleProgressivePages(queue: number[], generation: number): void {        window.clearTimeout(this.progressiveRenderTimer);
         const next = async (): Promise<void> => {
             if (this.destroyed || generation !== this.renderGeneration || !queue.length) {
                 if (this.searchQuery && generation === this.renderGeneration) this.runSearch(this.searchQuery, false);
@@ -830,6 +1087,7 @@ export class PdfReader {
         if (!this.pdf || this.destroyed || generation !== this.renderGeneration) return;
         const old = this.pages[pageNumber - 1];
         if (!old?.element.classList.contains("pz-page-placeholder")) return;
+        this.pageRenderInFlight += 1;
         try {
             const pageScale = await this.viewScaleForPage(pageNumber);
             const info = await renderPage(this.pdf, pageNumber, {
@@ -839,11 +1097,25 @@ export class PdfReader {
             if (this.destroyed || generation !== this.renderGeneration || !old.element.isConnected) return;
             old.element.replaceWith(info.element);
             this.pages[pageNumber - 1] = info;
+            // If this page was scaled while the container had no width (tab hidden, panel not laid
+            // out yet), its zoom can be clamped to the minimum and then differ from its siblings.
+            // Correct it against the live container width as soon as the page exists.
+            if (this.viewMode !== "custom" && this.pagesElement.clientWidth >= 200) {
+                const baseWidth = Number(info.element.dataset.baseWidth) || info.width;
+                const baseHeight = Number(info.element.dataset.baseHeight) || info.height;
+                const expected = this.scaleForDimensions(baseWidth, baseHeight);
+                const targetWidth = Math.max(160, this.pagesElement.clientWidth) - 32;
+                if (this.viewMode === "width" && Math.abs(info.width - targetWidth) > 2) {
+                    this.resizePageLayout(info, clamp(expected, 0.5, 3.5));
+                }
+            }
             this.paintPage(info);
             await this.renderPageLinks(info);
         } catch (error: any) {
             old.element.querySelector<HTMLElement>(".pz-page-loading")!.textContent = "加载失败，滚动到此页重试";
             this.host.logDebug("reader.page.progressive-failed", {page: pageNumber, message: error?.message || String(error)}, "warn");
+        } finally {
+            this.pageRenderInFlight = Math.max(0, this.pageRenderInFlight - 1);
         }
     }
 
@@ -952,14 +1224,6 @@ export class PdfReader {
             if (this.sideElement.classList.contains("is-open")) {
                 this.renderSide();
             }
-        } else if (action === "outline") {
-            if (this.sideElement.classList.contains("is-open") && this.sideTab === "outline") {
-                this.sideElement.classList.remove("is-open");
-                return;
-            }
-            this.sideTab = "outline";
-            this.sideElement.classList.add("is-open");
-            this.renderSide();
         } else if (action === "format-link") {
             this.showFormatMenu("link", anchor);
         } else if (action === "format-display") {
@@ -1008,13 +1272,24 @@ export class PdfReader {
             this.rectSelect?.setActive(false);
             const active = !this.screenshot?.isActive();
             if (active) {
-                this.insertionTarget = this.host.captureNoteInsertionTarget();
-                this.element.dataset.pzInsertionTarget = JSON.stringify({
-                    docId: this.insertionTarget.docId,
-                    blockId: this.insertionTarget.blockId || "",
-                    textOffset: this.insertionTarget.textOffset ?? -1,
-                    tracked: Boolean(this.insertionTarget.trackedHandle),
-                });
+                try {
+                    this.insertionTarget = this.host.captureNoteInsertionTarget();
+                } catch (error) {
+                    // Activation must not be blocked by a missing/lost note target; the capture path
+                    // will report the insertion failure later instead of leaving the tool unusable.
+                    console.warn("[pdf-zotero] capture insertion target failed", error);
+                    this.insertionTarget = {docId: "", blockId: "", textOffset: -1} as any;
+                }
+                try {
+                    this.element.dataset.pzInsertionTarget = JSON.stringify({
+                        docId: this.insertionTarget?.docId || "",
+                        blockId: this.insertionTarget?.blockId || "",
+                        textOffset: this.insertionTarget?.textOffset ?? -1,
+                        tracked: Boolean(this.insertionTarget?.trackedHandle),
+                    });
+                } catch {
+                    delete this.element.dataset.pzInsertionTarget;
+                }
             }
             this.screenshot?.setActive(active);
             this.updateScreenshotButton();
@@ -1553,6 +1828,11 @@ export class PdfReader {
         this.suppressScrollTrackingUntil = performance.now() + (smooth ? 500 : 120);
         const target = info.element.offsetTop - 8;
         this.pagesElement.scrollTo({top: target, behavior: smooth ? "smooth" : "auto"});
+        // Navigating straight to a page that the background queue has not reached must render it now;
+        // otherwise a multi-page PDF can appear stuck on page 1 after a jump.
+        if (info.element.classList.contains("pz-page-placeholder")) {
+            void this.renderProgressivePage(clamped, this.renderGeneration);
+        }
         this.scheduleSavePosition();
     }
 
@@ -1955,8 +2235,23 @@ export class PdfReader {
             return;
         }
         this.selection = anchor;
+        // Keep the selection page in sync for every highlight, not just right-click captures: the
+        // context builder used to attribute a fresh passage to whichever page was right-clicked
+        // last, so citations pointed at the previous selection's page.
+        this.lastSelectionPage = anchor.page;
+        // A new highlight is a new passage, so an earlier one's "already sent" marker no longer
+        // applies. Only clear it when the selection actually changed: a stray mouseup in the PDF (or
+        // simply clicking the page while a passage stays selected) used to re-arm a passage that had
+        // already been sent, so the "本轮附加选区" banner came back on its own.
+        if (selectionKey(anchor.text, anchor.page) !== this.qaConsumedSelection) {
+            this.qaConsumedSelection = "";
+        }
+        // Highlighting new text is an explicit intent to use it, so lift an earlier cancellation.
+        const mutedThread = this.host.store.state.qaActiveThread[this.data.attachmentId] || "";
+        if (mutedThread) this.qaSelectionMuted.delete(mutedThread);
         this.selectionRect = range.getBoundingClientRect();
         this.closeTranslationPopup(true);
+        this.showFloat(this.selectionRect);
         const rects = anchor.rects;
         this.translationAnchor = {
             page: anchor.page,
@@ -1965,7 +2260,6 @@ export class PdfReader {
             w: Math.max(...rects.map(item => item.x + item.w)) - Math.min(...rects.map(item => item.x)),
             h: Math.max(...rects.map(item => item.y + item.h)) - Math.min(...rects.map(item => item.y)),
         };
-        this.hideFloat();
         this.scheduleAutoTranslation();
     }
 
@@ -2042,7 +2336,7 @@ export class PdfReader {
         if (!panel) return;
         this.element.ownerDocument.addEventListener("pointerdown", this.closeQaMenuOnPointer, true);
         panel.addEventListener("contextmenu", this.onQaTextContextMenu);
-        panel.addEventListener("click", event => {
+        panel.addEventListener("click", async event => {
             const target = (event.target as HTMLElement).closest<HTMLElement>("[data-qa-act]");
             if (!target) return;
             const action = target.dataset.qaAct || "";
@@ -2083,6 +2377,23 @@ export class PdfReader {
                 }
             } else if (action === "attach") {
                 this.pickQaAttachments();
+            } else if (action === "new-project") {
+                const name = (await promptText({title: "新建研究项目", value: "新的研究项目", placeholder: "研究项目名称"}))?.trim();
+                if (!name) return;
+                const result = await this.host.store.saveQaProjectSelection(this.data.attachmentId, {newProjectName: name});
+                if (result.status !== "saved") showMessage("研究项目未保存，请重试", 5000, "error");
+                this.renderQa();
+            } else if (action === "knowledge-graph") {
+                const thread = this.host.store.qaActiveThread(this.data.attachmentId);
+                const projectId = thread.projectId || "";
+                if (projectId) openKnowledgeDialog(this.host, projectId, (attachmentId, page) => {
+                    if (attachmentId === this.data.attachmentId) this.navigateToPage(page, true, true);
+                    else {
+                        const attachment = this.host.store.getAttachment(attachmentId);
+                        if (attachment) this.host.openAttachment(attachment, page);
+                    }
+                }, () => this.renderQa());
+                else showMessage("请先选择或创建研究项目", 2500);
             } else if (action === "send") {
                 void this.sendQaQuestion();
             }
@@ -2094,6 +2405,12 @@ export class PdfReader {
                 event.preventDefault();
                 void this.sendQaQuestion();
             }
+        });
+        panel.querySelector<HTMLSelectElement>('[data-role="qa-project"]')?.addEventListener("change", async event => {
+            const projectId = (event.target as HTMLSelectElement).value;
+            const result = await this.host.store.saveQaProjectSelection(this.data.attachmentId, {projectId});
+            if (result.status !== "saved") showMessage("研究项目切换未保存，请重试", 5000, "error");
+            this.renderQa();
         });
         const resizer = panel.querySelector<HTMLElement>('[data-role="qa-resizer"]');
         resizer?.addEventListener("pointerdown", event => {
@@ -2213,14 +2530,45 @@ export class PdfReader {
         }
     }
 
+    private renderQaProject(thread: QaThread): void {
+        const select = this.qaPanel?.querySelector<HTMLSelectElement>('[data-role="qa-project"]');
+        if (!select) return;
+        const knowledge = this.host.store.state.knowledge;
+        const projects = Object.values(knowledge.projects).sort((a, b) => b.updatedAt - a.updatedAt);
+        select.replaceChildren();
+        const none = document.createElement("option");
+        none.value = "";
+        none.textContent = "本会话不使用项目记忆";
+        select.append(none);
+        for (const project of projects) {
+            const option = document.createElement("option");
+            option.value = project.id;
+            option.textContent = project.name;
+            select.append(option);
+        }
+        select.value = thread.projectId && knowledge.projects[thread.projectId]?.attachmentIds.includes(this.data.attachmentId)
+            ? thread.projectId : "";
+        const graph = this.qaPanel?.querySelector<HTMLButtonElement>('[data-qa-act="knowledge-graph"]');
+        if (graph) graph.disabled = !select.value;
+    }
+
     private renderQa(): void {
         const panel = this.qaPanel;
         const list = this.qaMessagesElement;
         if (!panel || !list) return;
+        // Attachments are keyed by thread, so deleted threads must not leave state behind.
+        for (const threadId of [...this.qaSelectionByThread.keys()]) {
+            if (!this.host.store.qaThread(threadId)) this.qaSelectionByThread.delete(threadId);
+        }
+        for (const threadId of [...this.qaSelectionMuted]) {
+            if (!this.host.store.qaThread(threadId)) this.qaSelectionMuted.delete(threadId);
+        }
+        this.renderQaSelection();
         const settings = this.host.store.state.settings;
         const modelLabel = panel.querySelector<HTMLElement>('[data-role="qa-model"]');
         if (modelLabel) modelLabel.textContent = settings.qaModelId ? `模型：${settings.qaModelId}` : "模型：思源当前 AI";
         const thread = this.host.store.qaActiveThread(this.data.attachmentId);
+        this.renderQaProject(thread);
         const titleLabel = panel.querySelector<HTMLElement>('[data-role="qa-title"]');
         if (titleLabel) titleLabel.textContent = thread.title || "新对话";
         list.innerHTML = "";
@@ -2254,6 +2602,20 @@ export class PdfReader {
                 files.textContent = message.attachments.map(file => `📎 ${file.name}`).join("  ");
                 item.append(files);
             }
+            if (message.failed) {
+                // A failed turn stays visible and retryable instead of looking like a question that
+                // was never answered and then silently entering the next prompt's history.
+                item.classList.add("is-failed");
+                const note = document.createElement("div");
+                note.className = "pz-qa-failed";
+                note.append(`未获得回答：${message.error || "请求失败"}`);
+                const retry = document.createElement("button");
+                retry.type = "button";
+                retry.textContent = "重试";
+                retry.addEventListener("click", () => void this.retryQaQuestion(message.id));
+                note.append(retry);
+                item.append(note);
+            }
             if (message.sources?.length) {
                 const source = document.createElement("div");
                 source.className = "pz-qa-sources";
@@ -2270,9 +2632,39 @@ export class PdfReader {
                 }
                 item.append(source);
             }
+            if (message.projectSources?.length) {
+                const source = document.createElement("div");
+                source.className = "pz-qa-sources";
+                source.append("项目文献：");
+                for (const reference of message.projectSources) {
+                    const attachment = this.host.store.getAttachment(reference.attachmentId);
+                    if (!attachment) continue;
+                    const link = document.createElement("a");
+                    link.textContent = `${attachment.fileName || "PDF"} · p.${reference.page}`;
+                    link.href = pdfPageHref(reference.attachmentId, reference.page);
+                    link.addEventListener("click", event => {
+                        event.preventDefault();
+                        this.host.openAttachment(attachment, reference.page);
+                    });
+                    source.append(link);
+                }
+                item.append(source);
+            }
+            if (message.unverifiedProjectSources?.length) {
+                const warning = document.createElement("div");
+                warning.className = "pz-qa-sources is-unverified";
+                warning.textContent = `未核实的跨文献页码：${message.unverifiedProjectSources.map(ref => `${ref.attachmentId} p.${ref.page}`).join("、")}`;
+                item.append(warning);
+            }
+            if (message.unverifiedSources?.length) {
+                const warning = document.createElement("div");
+                warning.className = "pz-qa-sources is-unverified";
+                warning.textContent = `模型还引用了未发送的页：${message.unverifiedSources.map(page => `p.${page}`).join("、")}（已忽略，未生成链接）`;
+                item.append(warning);
+            }
             if (message.role === "assistant") {
                 const question = index > 0 && thread.messages[index - 1]?.role === "user" ? thread.messages[index - 1].text.trim() : "";
-                const isGreeting = !question || /^(你好|您好|hi|hello|嗨|在吗)[！!。.？?\s]*$/i.test(question);
+                const isGreeting = !question || looksLikeGreeting(question);
                 if (question && !isGreeting) {
                     const actions = document.createElement("div");
                     actions.className = "pz-qa-message-actions";
@@ -2467,15 +2859,15 @@ export class PdfReader {
                     title.textContent = thread.title || "新对话";
                     main.append(title, meta);
                 }
-                main.addEventListener("click", () => {
+                main.addEventListener("click", async () => {
                     if (this.qaSelectionMode) {
                         if (this.qaSelectedThreadIds.has(thread.id)) this.qaSelectedThreadIds.delete(thread.id);
                         else this.qaSelectedThreadIds.add(thread.id);
                         this.renderQaSessions();
                         return;
                     }
-                    this.host.store.setActiveQaThread(this.data.attachmentId, thread.id);
-                    void this.host.store.save();
+                    const saved = await this.host.store.saveActiveQaThread(this.data.attachmentId, thread.id);
+                    if (!saved) showMessage("会话切换未保存，请重试", 5000, "error");
                     this.qaSessionsOpen = false;
                     this.closeQaSessions();
                     this.renderQa();
@@ -2694,7 +3086,9 @@ export class PdfReader {
         try {
             const pdfPage = await this.pdf.getPage(page);
             const content = await pdfPage.getTextContent();
-            const text = (content.items || []).map((item: any) => String(item?.str || "")).join(" ").trim();
+            // Rebuild real lines instead of joining every fragment with a space: section detection
+            // needs line starts, and a space-joined page hides every heading.
+            const text = pageTextFromItems(content.items as any[]);
             this.qaPageTextCache.set(page, text);
             return text;
         } catch {
@@ -2717,7 +3111,7 @@ export class PdfReader {
                     for (let page = 1; page <= Math.min(opened.pdf.numPages, 20); page++) {
                         const pdfPage = await opened.pdf.getPage(page);
                         const content = await pdfPage.getTextContent();
-                        out += `\n[p.${page}] ${(content.items || []).map((item: any) => item?.str || "").join(" ")}`;
+                        out += `\n[p.${page}] ${pageTextFromItems(content.items as any[])}`;
                         if (out.length > 20_000) break;
                     }
                     return out.slice(0, 20_000);
@@ -2732,57 +3126,169 @@ export class PdfReader {
         return "";
     }
 
-    private async buildQaContext(question: string): Promise<{context: string; sources: number[]}> {
-        if (!this.pdf) return {context: "", sources: []};
-        const settings = this.host.store.state.settings;
-        const current = this.currentPage;
-        const mode = (this.qaPanel?.querySelector<HTMLSelectElement>('[data-role="qa-mode"]')?.value || "auto");
-        const sources = new Set<number>();
-        let chunks: Array<{page: number; text: string}> = [];
-        if (mode === "full") {
-            const queryWords = question.toLowerCase().split(/[\s，。！？、；：,.!?;:]+/).filter(item => item.length >= 2).slice(0, 16);
-            for (let page = 1; page <= this.pdf.numPages; page++) {
-                const text = await this.pageText(page);
-                if (!text) continue;
-                let score = 0;
-                for (const word of queryWords) if (text.toLowerCase().includes(word)) score += 1;
-                chunks.push({page, text, score} as any);
+    /**
+     * Extract pages with bounded concurrency. Sequential `getTextContent()` was the reason "问全文"
+     * appeared to hang on a long PDF before the first token arrived.
+     */
+    private async collectQaPages(pages: number[], onProgress?: (message: string) => void): Promise<Map<number, string>> {
+        const texts = new Map<number, string>();
+        const total = this.pdf?.numPages || 0;
+        const queue = [...new Set(pages)].filter(page => page >= 1 && page <= total);
+        const count = queue.length;
+        let done = 0;
+        const worker = async () => {
+            while (queue.length) {
+                const page = queue.shift() as number;
+                texts.set(page, (await this.pageText(page)) || "");
+                done += 1;
+                if (count > 8) onProgress?.(`正在提取 PDF 文本 ${done}/${count} 页…`);
             }
-            chunks.sort((a: any, b: any) => b.score - a.score);
-            chunks = chunks.slice(0, 8);
-        } else {
-            const selected = this.selection?.text?.trim();
-            if (selected) {
-                chunks.push({page: this.selection!.page, text: selected});
-                sources.add(this.selection!.page);
-            }
-            const span = Math.max(1, Math.min(4, settings.qaContextPages || 2));
-            for (let page = Math.max(1, current - span); page <= Math.min(this.pdf.numPages, current + span); page++) {
-                const text = await this.pageText(page);
-                if (text) chunks.push({page, text});
-            }
-        }
-        chunks.sort((a, b) => a.page - b.page);
-        let context = "";
-        for (const chunk of chunks) {
-            sources.add(chunk.page);
-            const part = `\n\n[p.${chunk.page}]\n${chunk.text}`;
-            if (context.length + part.length > 32_000) break;
-            context += part;
-        }
-        for (const attachment of this.qaAttachments) {
-            const text = await this.attachmentText(attachment);
-            if (text) context += `\n\n[附件 ${attachment.name}]\n${text}`;
-        }
-        return {context: context.trim(), sources: [...sources].sort((a, b) => a - b)};
+        };
+        await Promise.all(Array.from({length: Math.min(6, count)}, worker));
+        return texts;
     }
 
-    private async sendQaQuestion(): Promise<void> {
+    private async buildQaContext(question: string, threadId: string, onProgress?: (message: string) => void): Promise<{
+        context: string;
+        sources: number[];
+        sentPassages: Array<{page: number; text: string}>;
+        consumeSelection: boolean;
+        consumedSelectionKey: string;
+    }> {
+        if (!this.pdf) return {context: "", sources: [], sentPassages: [], consumeSelection: false, consumedSelectionKey: ""};
+        const settings = this.host.store.state.settings;
+        const numPages = this.pdf.numPages;
+        const current = Math.max(1, Math.min(numPages, this.currentPage));
+        const mode = (this.qaPanel?.querySelector<HTMLSelectElement>('[data-role="qa-mode"]')?.value || "auto");
+        const terms = queryTerms(question);
+
+        // One resolution per send: the banner and the prompt both read this, so what the user sees
+        // attached is exactly what the model receives.
+        const resolution = resolveQaSelection({
+            stored: this.qaSelectionByThread.get(threadId) || null,
+            muted: this.qaSelectionMuted.has(threadId),
+            liveText: this.selection?.text || "",
+            livePage: this.selection?.page || 0,
+            fallbackPage: current,
+            consumedKey: this.qaConsumedSelection,
+        });
+
+        const pageTexts = new Map<number, string>();
+        const merge = (more: Map<number, string>) => {
+            for (const [page, text] of more) pageTexts.set(page, text);
+        };
+        const span = Math.max(1, Math.min(4, Number(settings.qaContextPages) || 2));
+        const windowPages: number[] = [];
+        for (let page = current - span; page <= current + span; page += 1) {
+            if (page >= 1 && page <= numPages) windowPages.push(page);
+        }
+
+        if (mode === "full") {
+            merge(await this.collectQaPages(Array.from({length: numPages}, (_, index) => index + 1), onProgress));
+        } else {
+            // Default path only touches the visible pages; the full-document scan is a fallback.
+            merge(await this.collectQaPages(windowPages, onProgress));
+        }
+
+        const spans = [...pageTexts.entries()]
+            .sort((a, b) => a[0] - b[0])
+            .flatMap(([page, text]) => detectSections(page, text));
+        const hasSections = spans.length > 0;
+        const idf = termIdf([...pageTexts.values()], terms);
+        const hitsOf = (text: string) => {
+            const lowered = text.toLowerCase();
+            return terms.reduce((sum, term) => sum + (lowered.includes(term) ? 1 : 0), 0);
+        };
+
+        const chunks: ContextChunk[] = [];
+        // A passage the user picked is the most specific context we have and it applies to "问全文"
+        // too: dropping it there left the banner claiming an attachment the prompt never contained.
+        if (resolution.text) {
+            chunks.push({page: resolution.page, text: `【用户选中的原文】\n${resolution.text}`, score: 1000});
+        }
+
+        const candidates = [...pageTexts.entries()]
+            .filter(([, text]) => text.trim())
+            .map(([page, text]): ContextChunk => ({
+                page,
+                text,
+                score: scoreText(text, terms, idf) + sectionWeight(hasSections ? sectionForPage(spans, page) : "body"),
+            }));
+        const matchedAnywhere = candidates.some(chunk => hitsOf(chunk.text) > 0);
+
+        if (mode === "full") {
+            chunks.push(...candidates);
+        } else {
+            for (const chunk of candidates) if (windowPages.includes(chunk.page)) chunks.push(chunk);
+            // Only when the visible window matched nothing do we pay for scanning the rest of the
+            // document, and then we keep just the best-matching pages.
+            if (!matchedAnywhere && terms.length >= 2 && !looksLikeGreeting(question)) {
+                const remaining: number[] = [];
+                for (let page = 1; page <= numPages; page += 1) if (!pageTexts.has(page)) remaining.push(page);
+                if (remaining.length) {
+                    onProgress?.("当前页没有命中，正在检索整份 PDF…");
+                    merge(await this.collectQaPages(remaining, onProgress));
+                    const idfAll = termIdf([...pageTexts.values()], terms);
+                    const rescored = [...pageTexts.entries()]
+                        .filter(([page, text]) => !windowPages.includes(page) && text.trim())
+                        .map(([page, text]): ContextChunk => ({
+                            page,
+                            text,
+                            score: scoreText(text, terms, idfAll) + sectionWeight(hasSections ? sectionForPage(spans, page) : "body"),
+                        }))
+                        .filter(chunk => hitsOf(chunk.text) > 0)
+                        .sort((a, b) => b.score - a.score)
+                        .slice(0, 6);
+                    chunks.push(...rescored);
+                }
+            }
+        }
+
+        const budget = contextCharBudget(settings.qaContextWindow || 32000, [...pageTexts.values()].join(""));
+        const packed = packContext(chunks, budget);
+        const sources = new Set<number>(packed.pages);
+        let context = packed.context;
+        for (const attachment of this.qaAttachments) {
+            const text = await this.attachmentText(attachment);
+            // Silence here made an unreadable attachment look like it had been sent.
+            if (text) context += `\n\n[附件 ${attachment.name}]\n${text}`;
+            else showMessage(`附件「${attachment.name}」没有可读取的文本，未加入上下文`, 5000, "error");
+        }
+        return {
+            context: context.trim(),
+            sources: [...sources].sort((a, b) => a - b),
+            sentPassages: packed.passages,
+            // Unpinned passages are consumed only after a successful answer, so a failure keeps the
+            // passage for the retry button.
+            consumeSelection: resolution.consume,
+            // A live selection has no stored record to delete, so remember its identity instead.
+            // This also covers a stored attachment that happens to be the passage still selected in
+            // the PDF: without it, deleting the stored record would let the same text come straight
+            // back through the live-selection path on the next question.
+            consumedSelectionKey: resolution.text ? selectionKey(resolution.text, resolution.page) : "",
+        };
+    }
+
+    private async sendQaQuestion(questionOverride = "", threadOverride = ""): Promise<void> {
         if (this.qaBusy || !this.qaInput) return;
-        const question = this.qaInput.value.trim();
+        const question = (questionOverride || this.qaInput.value).trim();
         if (!question) return;
         this.qaBusy = true;
         const settings = this.host.store.state.settings;
+        // Pin the thread for the whole turn: re-reading the "active" thread after the awaits below is
+        // what let the question land in thread A while the answer was written into thread B.
+        const thread = threadOverride
+            ? (this.host.store.qaThread(threadOverride) || this.host.store.qaActiveThread(this.data.attachmentId))
+            : this.host.store.qaActiveThread(this.data.attachmentId);
+        const threadId = thread.id;
+        const projectId = thread.projectId && this.host.store.state.knowledge.projects[thread.projectId]?.attachmentIds.includes(this.data.attachmentId)
+            ? thread.projectId : "";
+        const projectAttachmentIds = projectId ? [...this.host.store.state.knowledge.projects[projectId].attachmentIds] : [];
+        const currentFingerprint = this.host.store.getAttachment(this.data.attachmentId)?.fingerprint || "";
+        // Snapshot at send time: the page count and the attached passage must not change under us
+        // while the answer is being generated.
+        const totalPages = this.pdf?.numPages || 0;
+        const attachmentBefore = this.qaSelectionByThread.get(threadId) || null;
         const userMessage: QaMessage = {
             id: `qa-${Date.now()}-u`,
             role: "user",
@@ -2791,9 +3297,15 @@ export class PdfReader {
             sources: [],
             attachments: [...this.qaAttachments],
         };
-        const thread = this.host.store.qaActiveThread(this.data.attachmentId);
-        this.host.store.addQaMessage(thread.id, userMessage);
-        await this.host.store.save();
+        this.host.store.addQaMessage(threadId, userMessage);
+        if (!(await this.host.store.save())) {
+            userMessage.failed = true;
+            userMessage.error = "问题记录保存失败，尚未发送给 AI";
+            this.qaBusy = false;
+            this.renderQa();
+            showMessage(userMessage.error, 6000, "error");
+            return;
+        }
         this.qaInput.value = "";
         this.renderQa();
         const list = this.qaMessagesElement;
@@ -2808,30 +3320,53 @@ export class PdfReader {
             list.scrollTop = list.scrollHeight;
         }
         try {
-            const {context} = await this.buildQaContext(question);
-            const current = this.host.store.qaActiveThread(this.data.attachmentId);
-            const history = current.messages.slice(-9, -1).map(item => `${item.role === "user" ? "用户" : "AI"}：${item.text}`).join("\n");
-            const knowledgeRule = settings.qaKnowledgeMode === "pdf"
-                ? [
-                    "只依据下面的 PDF 上下文回答。",
-                    "如果上下文中没有足够依据，明确说“文中未提及”，不要编造。",
-                ]
-                : [
-                    "PDF 上下文只是参考资料，不是必须使用的限制。",
-                    "问题与 PDF 有关且有依据时，优先使用 PDF 内容并标注页码。",
-                    "如果 PDF 未提及该问题，或问题本身属于通用知识，可以直接用通用知识回答；但必须先说明“文中未提及”或“以下为通用知识，非 PDF 原文”，不要编造 PDF 页码。",
-                    "如果问题中的术语疑似错别字、音译不统一或指向另一个常见术语，先说明你理解的正确术语，再回答；不要因为 PDF 里没有这个错词就拒绝。",
-                ];
+            // The attachment stays resolved for this thread only; it is consumed after a successful
+            // answer (see consumeSelection) instead of silently riding along with every later turn.
+            const {context, sources: sentPages, sentPassages, consumeSelection, consumedSelectionKey} = await this.buildQaContext(question, threadId, message => {
+                streamBody.textContent = message;
+            });
+            const fingerprints = projectId ? await this.host.store.knowledgeFingerprints(projectAttachmentIds) : {};
+            const projectMemory = projectId && settings.qaKnowledgeMode !== "pdf"
+                ? retrieveProjectMemoryContext(this.host.store.state.knowledge, projectId, question, this.data.attachmentId, 6, fingerprints)
+                : {text: "", sources: []};
+            const indexedSources: Array<{attachmentId: string; page: number}> = [];
+            const indexedPages: Array<{attachmentId: string; fingerprint: string; page: number; text: string}> = [];
+            let indexedContext = "";
+            // "仅依据 PDF" excludes uncited model knowledge, not other PDFs that the user
+            // explicitly placed in this project and indexed for retrieval.
+            if (projectId) {
+                const project = this.host.store.state.knowledge.projects[projectId];
+                const ids = project.attachmentIds.filter(id => id !== this.data.attachmentId);
+                const passages = await retrieveProjectPassages(ids, this.data.attachmentId, question,
+                    id => this.host.store.loadPdfKnowledgeIndex(id), 4,
+                    (done, total) => { streamBody.textContent = `正在检索项目文献 ${done}/${total}…`; });
+                indexedContext = passages.map(item => {
+                    indexedSources.push({attachmentId: item.attachmentId, page: item.page});
+                    indexedPages.push({attachmentId: item.attachmentId, fingerprint: item.fingerprint, page: item.page, text: item.text});
+                    const documentTitle = this.host.store.getAttachment(item.attachmentId)?.fileName || item.attachmentId;
+                    return `- [doc:${item.attachmentId}:p.${item.page}] ${documentTitle.slice(0, 160)}：${item.text}`;
+                }).join("\n");
+            }
+            // Failed turns are kept for the retry button but must not pollute the model's history.
+            // Prior AI answers are explicitly marked as non-evidence by the shared formatter.
+            const history = formatQaHistory((this.host.store.qaThread(threadId)?.messages || []).slice(0, -1) as QaHistoryMessage[], 8);
+            const answerRules = qaAnswerPolicy({
+                knowledgeMode: settings.qaKnowledgeMode === "pdf" ? "pdf" : "auto",
+                hasProjectMemory: Boolean(projectMemory.text),
+                hasIndexedPassages: Boolean(indexedContext),
+            });
             const prompt = [
                 "你是论文阅读助手，也可以回答与论文相关的通用科学问题。",
-                ...knowledgeRule,
-                "涉及文章内容时，在句末用 [p.页码] 标注来源，只标注实际引用的页。",
+                ...answerRules,
                 "请使用 Markdown 输出：该分条的分条，该加粗的加粗，公式用 LaTeX 的 $...$ 或 $$...$$。",
                 "用户只是问候时，用一两句话简短回应，不要输出能力清单，也不要主动总结全文。",
                 "回答长度跟随问题；不要默认输出长篇报告。直接回答，不要先列“我能做什么”。",
                 "",
                 "PDF 上下文（可能与本问题无关，只在相关时使用）：",
                 context || "（没有可用的 PDF 文本）",
+                projectMemory.text ? `\n当前研究项目的已有认识（这些是有来源的整理，不等于 PDF 原文；推断须明确标出）：\n${projectMemory.text}` : "",
+                projectMemory.text ? "项目记忆中的‘人工转录公式’仅是用户整理；若未在本轮 PDF 原文中核对到方程，不得称为论文原式，也不得仅凭记忆给它补 PDF 引用。" : "",
+                indexedContext ? `\n项目中其他 PDF 的相关原文片段（仅在相关时使用；每条都有独立文献和页码）：\n${indexedContext}` : "",
                 "",
                 history ? `最近对话：\n${history}` : "",
                 "",
@@ -2848,32 +3383,124 @@ export class PdfReader {
                 streamBody.classList.remove("pz-qa-loading");
                 streamBody.innerHTML = renderQaMarkdown(full);
                 if (list) list.scrollTop = list.scrollHeight;
-            });
+            }, settings);
             if (!answer.trim()) throw new Error("AI 返回空内容");
             streamBody.classList.remove("pz-qa-loading");
             streamBody.innerHTML = renderQaMarkdown(answer);
-            const cited = [...answer.matchAll(/\[p\.?\s*(\d+)\]/gi)]
-                .map(match => Number(match[1]))
-                .filter(page => Number.isFinite(page) && page > 0);
-            const sources = [...new Set(cited)].sort((a, b) => a - b);
+            // Only pages that were actually sent and exist may become clickable citations; the rest
+            // are reported instead of being turned into links to pages the model never saw.
+            const check = verifyCitations(answer, sentPages, totalPages);
+            const projectCheck = verifyProjectMemoryCitations(answer, [...projectMemory.sources, ...indexedSources]);
             const assistantMessage: QaMessage = {
                 id: `qa-${Date.now()}-a`,
                 role: "assistant",
                 text: answer,
                 createdAt: Date.now(),
-                sources,
+                sources: check.pages,
+                unverifiedSources: check.unverified,
+                projectSources: projectCheck.valid,
+                unverifiedProjectSources: projectCheck.unverified,
                 attachments: [],
             };
-            this.host.store.addQaMessage(current.id, assistantMessage);
-            await this.host.store.save();
+            this.host.store.addQaMessage(threadId, assistantMessage);
+            if (!(await this.host.store.save())) {
+                // Keep the answer visible for copying, but do not consume the selection or launch
+                // background memory maintenance for a turn that is not durably recorded.
+                this.renderQa();
+                showMessage("AI 已回答，但问答记录保存失败；请先复制回答并检查思源存储", 8000, "error");
+                return;
+            }
+            // Consume only the passage that was actually sent: if the user attached a new one while
+            // the answer was streaming, that new attachment must survive.
+            if (consumeSelection && sameSelectionAttachment(this.qaSelectionByThread.get(threadId), attachmentBefore)) {
+                this.qaSelectionByThread.delete(threadId);
+            }
+            if (consumedSelectionKey) this.qaConsumedSelection = consumedSelectionKey;
             this.qaAttachments = [];
             this.renderQa();
+            if (projectId && !looksLikeGreeting(question)) {
+                // Memory maintenance is deliberately off the answer's critical path. The project,
+                // turn IDs and page texts are frozen so switching tabs cannot redirect the write.
+                const pageTexts = new Map<number, string>();
+                for (const passage of sentPassages) {
+                    // Keep a non-whitespace boundary so quote normalization cannot accidentally
+                    // validate text stitched together from two separate prompt passages.
+                    pageTexts.set(passage.page, [pageTexts.get(passage.page), passage.text].filter(Boolean).join("\n【片段边界】\n"));
+                }
+                const memoryTurn = {
+                    projectId, attachmentId: this.data.attachmentId, threadId,
+                    userMessageId: userMessage.id, assistantMessageId: assistantMessage.id,
+                    question, answer, sentPages, pageText: async (page: number) => pageTexts.get(page) || "",
+                    projectPages: indexedPages, currentFingerprint, fingerprints,
+                };
+                void proposeKnowledgeAfterTurn(this.host.store.state.knowledge, memoryTurn,
+                    settings.qaModelId, settings).then(async draft => {
+                    for (let attempt = 0; attempt < 3; attempt++) {
+                        // AI generation can take seconds. Rebase the proposal onto the latest
+                        // knowledge immediately before writing; never mutate live memory first.
+                        const expected = JSON.stringify(this.host.store.state.knowledge);
+                        const candidate = JSON.parse(expected);
+                        const count = await applyKnowledgeDraft(candidate, memoryTurn, draft);
+                        if (!count) return;
+                        const result = await this.host.store.saveKnowledgeCandidate(expected, candidate);
+                        if (result === "saved") return;
+                        if (result === "failed") {
+                            showMessage("研究记忆保存失败；未提交本轮整理，请检查思源存储", 6000, "error");
+                            return;
+                        }
+                        if (result === "invalid") {
+                            // The draft introduces dangling or cross-project references; retrying the
+                            // same draft cannot fix that, so stop instead of overwriting memory.
+                            showMessage("本轮研究记忆未通过一致性校验，已放弃整理；可稍后重试或检查知识图谱引用", 6000, "error");
+                            return;
+                        }
+                    }
+                    showMessage("研究记忆与其他编辑同时更新；本轮整理未提交，请稍后重试", 6000, "error");
+                }).catch(error => {
+                    console.warn("[pdf-zotero] knowledge maintenance failed", error);
+                    this.host.logDebug("knowledge.maintain.failed", {
+                        projectId,
+                        message: String(error?.message || error || ""),
+                    }, "warn");
+                    showMessage(`本轮回答已保存，但研究记忆整理失败：${error?.message || error}`, 8000, "error");
+                });
+            }
+            const activeId = this.host.store.state.qaActiveThread[this.data.attachmentId] || "";
+            if (activeId && activeId !== threadId) {
+                showMessage(`回答已保存到「${thread.title || "新对话"}」会话`, 3200);
+            }
         } catch (error: any) {
-            showMessage(`PDF 问答失败：${error?.message || String(error)}`, 6000, "error");
+            // Record the failure on the question itself so the turn is visibly incomplete and can be
+            // retried, instead of leaving a question that looks answered but has no reply.
+            const stored = this.host.store.qaThread(threadId)?.messages.find(item => item.id === userMessage.id);
+            let failureSaved = true;
+            if (stored) {
+                stored.failed = true;
+                stored.error = String(error?.message || error || "请求失败");
+                failureSaved = await this.host.store.save();
+            }
             this.renderQa();
+            showMessage(`PDF 问答失败：${stored?.error || String(error?.message || error)}${failureSaved ? "" : "；失败记录也未能保存"}`, 6000, "error");
         } finally {
             this.qaBusy = false;
         }
+    }
+
+    /** Re-send a failed question from the transcript, dropping the failed turn first. */
+    private async retryQaQuestion(messageId: string): Promise<void> {
+        const thread = this.host.store.qaActiveThread(this.data.attachmentId);
+        const index = thread.messages.findIndex(message => message.id === messageId);
+        if (index < 0) return;
+        const failed = thread.messages[index];
+        if (!failed.failed) return;
+        thread.messages.splice(index, 1);
+        await this.host.store.save();
+        this.renderQa();
+        // Restore the files the failed turn carried, so the retry sends what the transcript shows.
+        this.qaAttachments = [...(failed.attachments || [])];
+        this.renderQaAttachments();
+        if (this.qaInput) this.qaInput.value = failed.text;
+        await this.sendQaQuestion(failed.text, thread.id);
     }
 
     private normalizeQaNoteText(text: string): string {
@@ -3302,6 +3929,10 @@ export class PdfReader {
             if (this.translationPopup !== popup) return;
             this.translationOutsideHandler = (event: PointerEvent): void => {
                 if (this.translationPopup !== popup) return;
+                // Only a primary press dismisses the popup. Closing it also clears the PDF selection,
+                // so treating right-click as "outside" made the selection vanish exactly when the
+                // user right-clicked it to open the context menu.
+                if (event.button !== 0) return;
                 if (!popup.contains(event.target as Node)) this.closeTranslationPopup();
             };
             document.addEventListener("pointerdown", this.translationOutsideHandler, {capture: true});
@@ -3396,6 +4027,7 @@ export class PdfReader {
     }
 
     private async createAnnotation(): Promise<Annotation | null> {
+        if (this.annotationSavePending) return null;
         if (!this.selection) {
             return null;
         }
@@ -3418,9 +4050,22 @@ export class PdfReader {
             createdAt: now,
             updatedAt: now,
         };
-        this.host.store.addAnnotation(annotation);
+        // The annotation and its project reading evidence must appear together only after save.
+        this.annotationSavePending = true;
+        let saved: "saved" | "stale" | "failed" | "invalid" = "failed";
+        try {
+            saved = await this.host.store.saveHighlightEvidence(annotation);
+        } catch (error) {
+            this.host.logDebug("pdf.highlight.save.failed", {annotationId: annotation.id, error: String(error)});
+        } finally {
+            this.annotationSavePending = false;
+        }
+        if (saved !== "saved") {
+            showMessage(saved === "invalid" ? "高亮未保存：证据引用未通过一致性校验，请重试"
+                : saved === "stale" ? "高亮期间项目或标注已变化，请重试" : "高亮保存失败，请重试", 5000, "error");
+            return null;
+        }
         this.annotations.push(annotation);
-        await this.host.store.save();
         if (this.host.store.state.settings.writePdfAnnotations) {
             try {
                 await this.writeAnnotationToPdf(annotation);
@@ -3551,7 +4196,181 @@ export class PdfReader {
         this.scrollSideTo(annotation.id);
     }
 
+    /**
+     * Text-selection context menu (A-1): ask the AI about exactly what the user highlighted.
+     * Returns true when the menu was taken over, so the annotation menus do not also open.
+     */
+    private handleSelectionContextMenu(event: MouseEvent): boolean {
+        // Superseded: the reader's own selection menu now carries the AI rows, so this handler only
+        // needs to keep the snapshot alive for that menu and must not open a second popup.
+        return false;
+    }
+
+    /** Small popup for a highlighted passage: ask about it, or explain it. */
+    private showSelectionAiMenu(x: number, y: number, text: string): void {
+        this.closeSelectionAiMenu();
+        const menu = document.createElement("div");
+        menu.className = "pz-selection-ai-menu";
+        const makeItem = (label: string, icon: string, prompt: string) => {
+            const button = document.createElement("button");
+            button.type = "button";
+            button.innerHTML = `<span class="pz-selection-ai-icon">${icon}</span>${escapeHtml(label)}`;
+            button.addEventListener("click", event => {
+                event.stopPropagation();
+                this.closeSelectionAiMenu();
+                void this.askSelection(text, prompt);
+            });
+            menu.append(button);
+        };
+        makeItem("问 AI 这段内容", "💬", "");
+        makeItem("解释这段", "📖", "请解释这段内容的含义，必要时补充背景知识：");
+        makeItem("翻译这段", "🌐", "请把这段内容翻译成中文，并保留专业术语的英文原文：");
+        document.body.append(menu);
+        const rect = menu.getBoundingClientRect();
+        menu.style.left = `${Math.max(6, Math.min(window.innerWidth - rect.width - 6, x))}px`;
+        menu.style.top = `${Math.max(6, Math.min(window.innerHeight - rect.height - 6, y))}px`;
+        this.selectionAiMenu = menu;
+        // Only a primary-button press dismisses the menu. A right click also fires pointerdown
+        // before contextmenu, which used to tear the menu down the instant it opened.
+        const close = (event: PointerEvent) => {
+            if (event.button !== 0) return;
+            if (menu.contains(event.target as Node)) return;
+            this.closeSelectionAiMenu();
+        };
+        setTimeout(() => document.addEventListener("pointerdown", close, true), 0);
+    }
+
+    private closeSelectionAiMenu(): void {
+        this.selectionAiMenu?.remove();
+        this.selectionAiMenu = null;
+    }
+
+    /**
+     * Open the QA panel focused on a highlighted passage.
+     * `autoSend` is for menu items that are already a complete instruction ("explain this"), so the
+     * user gets the answer in one click; the free-form "ask AI" item only pre-fills the box.
+     *
+     * The passage is attached to the currently active thread rather than to the reader instance, so
+     * switching conversations restores each thread's own attachment instead of inheriting it.
+     */
+    private async askSelection(text: string, promptPrefix: string, autoSend = false, page = 0): Promise<void> {
+        const panel = this.qaPanel;
+        if (!panel) return;
+        if (panel.hidden) this.toggleQaPanel();
+        if (!this.qaInput) return;
+        // Always leave something answerable in the box: a half sentence like "请基于上面这段内容回答："
+        // was sent verbatim and the model correctly refused it as not a question.
+        this.qaInput.value = promptPrefix || "请解释这段内容的核心含义。";
+        const thread = this.host.store.qaActiveThread(this.data.attachmentId);
+        const resolvedPage = page || this.lastSelectionPage || this.selection?.page || this.currentPage;
+        this.qaSelectionByThread.set(thread.id, makeSelectionAttachment(text, resolvedPage, false));
+        // An explicit attach overrides an earlier cancellation of the previous passage.
+        this.qaSelectionMuted.delete(thread.id);
+        this.qaConsumedSelection = "";
+        const modeSelect = panel.querySelector<HTMLSelectElement>('[data-role="qa-mode"]');
+        if (modeSelect) modeSelect.value = "auto";
+        this.qaInput.focus();
+        const inputLength = this.qaInput.value.length;
+        this.qaInput.setSelectionRange(inputLength, inputLength);
+        this.renderQaSelection();
+        if (autoSend) await this.sendQaQuestion();
+    }
+
+    /**
+     * Show the passage that will actually be sent with the next question.
+     *
+     * This is the single source of truth: it resolves the same attachment the send path resolves,
+     * so a cancelled passage disappears here AND from the prompt, and the page label is the page
+     * the passage really came from.
+     */
+    private renderQaSelection(): void {
+        const box = this.qaPanel?.querySelector<HTMLElement>('[data-role="qa-selection"]');
+        if (!box) return;
+        const thread = this.host.store.qaActiveThread(this.data.attachmentId);
+        const resolution = resolveQaSelection({
+            stored: this.qaSelectionByThread.get(thread.id) || null,
+            muted: this.qaSelectionMuted.has(thread.id),
+            liveText: this.selection?.text || "",
+            livePage: this.selection?.page || 0,
+            fallbackPage: this.currentPage,
+            consumedKey: this.qaConsumedSelection,
+        });
+        if (!resolution.text) {
+            box.hidden = true;
+            box.textContent = "";
+            return;
+        }
+        const stored = this.qaSelectionByThread.get(thread.id);
+        const pinned = Boolean(stored?.pinned);
+        const label = pinned ? "每轮附加选区" : "本轮附加选区";
+        box.hidden = false;
+        box.innerHTML = [
+            `<span class="pz-qa-selection-label">${label}</span>`,
+            `<span class="pz-qa-selection-text" title="${escapeHtml(resolution.text.slice(0, 600))}">p.${resolution.page} · ${escapeHtml(selectionSnippet(resolution.text))}</span>`,
+            `<button type="button" class="pz-qa-selection-locate" title="在 PDF 中定位这段原文">定位</button>`,
+            `<button type="button" class="pz-qa-selection-pin" title="${pinned ? "改回仅本次提问使用" : "在本会话的每次提问中都带上"}">${pinned ? "已固定" : "固定"}</button>`,
+            `<button type="button" class="pz-qa-selection-clear" title="取消附加选区（本轮及后续提问都不再使用）">×</button>`,
+        ].join("");
+        box.querySelector(".pz-qa-selection-locate")?.addEventListener("click", event => {
+            event.stopPropagation();
+            this.flashQaPassage(resolution.page, resolution.text);
+        });
+        box.querySelector(".pz-qa-selection-pin")?.addEventListener("click", event => {
+            event.stopPropagation();
+            // Pinning materializes the passage as this thread's stored attachment; unpinning makes it
+            // one-shot again. Either way the banner and the prompt keep agreeing.
+            this.qaSelectionByThread.set(thread.id, makeSelectionAttachment(resolution.text, resolution.page, !pinned));
+            this.qaSelectionMuted.delete(thread.id);
+            this.renderQaSelection();
+        });
+        box.querySelector(".pz-qa-selection-clear")?.addEventListener("click", event => {
+            event.stopPropagation();
+            // Delete the stored attachment AND mute the live selection for this thread, otherwise the
+            // send path fell back to `this.selection` and still sent the text the user just cancelled.
+            this.qaSelectionByThread.delete(thread.id);
+            this.qaSelectionMuted.add(thread.id);
+            this.renderQaSelection();
+        });
+    }
+
+    /**
+     * Jump to the passage's page and flash the matching text-layer fragments, so the user can
+     * confirm that what the banner holds is really the text on the page.
+     */
+    private flashQaPassage(page: number, text: string): void {
+        if (!(page >= 1)) return;
+        this.navigateToPage(page, true, true);
+        const needle = normalizeSelectionText(text).replace(/\s+/g, "").slice(0, 40);
+        if (!needle) return;
+        const attempt = (tries: number) => {
+            const pageEl = this.pagesElement?.querySelector<HTMLElement>(`.pz-page[data-page="${page}"]`);
+            const layer = pageEl?.querySelector<HTMLElement>(".pz-text-layer");
+            const spans = layer ? Array.from(layer.querySelectorAll<HTMLElement>("span")) : [];
+            const flat = spans.map(span => (span.textContent || "").replace(/\s+/g, ""));
+            const joined = flat.join("");
+            const at = joined.indexOf(needle);
+            if (at < 0) {
+                if (tries > 0) window.setTimeout(() => attempt(tries - 1), 260);
+                else showMessage("未能在该页找到这段文字（可能已被重新排版）", 3000);
+                return;
+            }
+            const hits = new Set<number>();
+            let cursor = 0;
+            for (let index = 0; index < flat.length; index += 1) {
+                const end = cursor + flat[index].length;
+                if (end > at && cursor < at + needle.length) hits.add(index);
+                cursor = end;
+            }
+            hits.forEach(index => spans[index]?.classList.add("pz-qa-passage-flash"));
+            window.setTimeout(() => hits.forEach(index => spans[index]?.classList.remove("pz-qa-passage-flash")), 2600);
+        };
+        window.setTimeout(() => attempt(8), 220);
+    }
+
     private readonly onContextMenu = (event: MouseEvent): void => {
+        // A text selection wins over the annotation menus: the user highlighted something and
+        // wants to act on that text, not on whatever annotation sits underneath.
+        if (this.handleSelectionContextMenu(event)) return;
         const pageElement = (event.target as HTMLElement).closest<HTMLElement>(".pz-page");
         let regionId = (event.target as HTMLElement).closest<HTMLElement>("[data-region-id]")?.dataset.regionId || "";
         if (!regionId && pageElement) {
@@ -3592,13 +4411,18 @@ export class PdfReader {
             this.showHighlightEditMenu(event.clientX, event.clientY, "annotation", annotationId);
             return;
         }
+        // The browser may already have collapsed the highlight by the time contextmenu fires, so
+        // fall back to the anchor captured on mouseup plus the mousedown snapshot.
         const liveSelection = window.getSelection();
-        if (!this.selection || !liveSelection || liveSelection.isCollapsed) {
-            return;
-        }
+        const stillSelected = Boolean(liveSelection && !liveSelection.isCollapsed);
+        if (!this.selection && !this.lastSelectionSnapshot) return;
+        if (!stillSelected && !this.lastSelectionSnapshot) return;
         event.preventDefault();
         event.stopPropagation();
-        this.closeTranslationPopup();
+        // Hide the auto-translation popup but keep the selection: the menu below reads
+        // `this.selection` for "copy selected text" / "copy link to search", and closing it the
+        // hard way used to null the passage and drop the highlight the menu was opened for.
+        this.closeTranslationPopup(true);
         this.showSelectionContextMenu(event.clientX, event.clientY);
     };
 
@@ -3614,6 +4438,11 @@ export class PdfReader {
         const menu = document.createElement("div");
         menu.className = "pz-selection-menu";
         if (x > window.innerWidth - 620) menu.classList.add("is-leftward");
+        // Every exit path releases the frozen highlight; otherwise it would stick to the page.
+        const dismiss = () => {
+            menu.remove();
+            this.unfreezeSelectionOverlay();
+        };
         const row = (label: string, className = "", swatch = "") => {
             const item = document.createElement("div");
             item.className = `pz-selection-row ${className}`;
@@ -3633,7 +4462,7 @@ export class PdfReader {
                     const leaf = row(displayLabel, "is-leaf" + (settings.displayTextFormat === displayValue ? " is-current" : ""));
                     leaf.addEventListener("click", event => {
                         event.stopPropagation();
-                        menu.remove();
+                        dismiss();
                         void this.executeSelectionProduct(color.id, linkValue, displayValue);
                     });
                     displayMenu.append(leaf);
@@ -3649,14 +4478,14 @@ export class PdfReader {
         menu.append(separator);
         const translateRow = row("译  Translate selection", "is-action");
         translateRow.addEventListener("click", () => {
-            menu.remove();
+            dismiss();
             void this.translateSelection(true);
         });
         menu.append(translateRow);
         const copyText = row("▣  Copy selected text", "is-action");
         copyText.addEventListener("click", async () => {
             const text = this.selection?.text || "";
-            menu.remove();
+            dismiss();
             try { await navigator.clipboard.writeText(text); showMessage("已复制选中文本", 1800); }
             catch { showMessage("复制选中文本失败", 3000, "error"); }
         });
@@ -3666,21 +4495,66 @@ export class PdfReader {
             const selection = this.selection;
             if (!selection) return;
             const href = `${pdfPageHref(this.data.attachmentId, selection.page)}&search=${encodeURIComponent(selection.text)}`;
-            menu.remove();
+            dismiss();
             try { await navigator.clipboard.writeText(href); showMessage("已复制 PDF 搜索链接", 1800); }
             catch { showMessage("复制搜索链接失败", 3000, "error"); }
         });
         menu.append(copySearch);
+        // AI actions live in this same menu: one right-click surface instead of two competing popups.
+        const selectionText = this.selection?.text || this.lastSelectionSnapshot || "";
+        if (selectionText) {
+            const aiSeparator = document.createElement("div");
+            aiSeparator.className = "pz-selection-separator";
+            menu.append(aiSeparator);
+            const aiRow = (label: string, prompt: string, autoSend = false) => {
+                const item = row(label, "is-action");
+                item.addEventListener("click", () => {
+                    dismiss();
+                    void this.askSelection(selectionText, prompt, autoSend);
+                });
+                menu.append(item);
+            };
+            aiRow("💬  问 AI 这段内容", "请解释这段内容的核心含义。");
+            aiRow("📖  解释这段", "请解释这段内容的含义，必要时补充专业背景。", true);
+            aiRow("🌐  翻译这段（AI）", "请把这段内容翻译成中文，并保留专业术语的英文原文。", true);
+        }
         const customize = row("⚙  Customize menu…", "is-action");
-        customize.addEventListener("click", () => { menu.remove(); this.openFormatCustomize(); });
+        customize.addEventListener("click", () => { dismiss(); this.openFormatCustomize(); });
         menu.append(customize);
         document.body.append(menu);
         const rect = menu.getBoundingClientRect();
         menu.style.left = `${clamp(x, 6, Math.max(6, innerWidth - rect.width - 6))}px`;
         menu.style.top = `${clamp(y, 6, Math.max(6, innerHeight - rect.height - 6))}px`;
+        // The native selection is gone by now, so repaint the highlight from the rects captured on
+        // right-button-down; without this the user sees nothing selected while the menu is open.
+        this.restoreSelectionHighlight();
         window.setTimeout(() => document.addEventListener("pointerdown", event => {
-            if (!menu.contains(event.target as Node)) menu.remove();
+            if (!menu.contains(event.target as Node)) dismiss();
         }, {once: true, capture: true}), 0);
+    }
+
+    /**
+     * Put the highlight back for the duration of the menu: re-apply the cloned range so the native
+     * selection exists again, then repaint the overlay from the saved rects as immediate feedback.
+     */
+    private restoreSelectionHighlight(): void {
+        const range = this.lastSelectionRange;
+        let restored = false;
+        if (range && range.startContainer.isConnected && range.endContainer.isConnected) {
+            const selection = window.getSelection();
+            if (selection) {
+                try {
+                    selection.removeAllRanges();
+                    selection.addRange(range);
+                    restored = true;
+                } catch {
+                    // A range can go stale if the document changed; the overlay below still works.
+                }
+            }
+        }
+        this.traceSelection(`restore(range=${restored})`);
+        this.selectionOverlayFrozen = true;
+        this.paintFrozenSelection();
     }
 
     private showHighlightEditMenu(x: number, y: number, kind: "annotation" | "region", id: string): void {

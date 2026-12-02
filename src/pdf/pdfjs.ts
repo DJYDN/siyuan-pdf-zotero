@@ -22,7 +22,9 @@ function installRafFallback(): void {
     target.__pzRafFallback = true;
     const nativeRaf = window.requestAnimationFrame.bind(window);
     window.requestAnimationFrame = (callback: FrameRequestCallback): number => {
-        if (document.visibilityState === "visible" && document.hasFocus()) {
+        // E2E runs in a background/occluded Electron window; expose a switch so the test can force
+        // timer pumping instead of silently waiting on a throttled rAF.
+        if (!target.__pzForceRafFallback && document.visibilityState === "visible" && document.hasFocus()) {
             return nativeRaf(callback);
         }
         return window.setTimeout(() => callback(performance.now()), 16);
@@ -128,13 +130,6 @@ export async function renderPage(pdf: PdfDocument, pageNumber: number, options: 
     pageElement.dataset.baseWidth = (viewport.width / scale).toFixed(4);
     pageElement.dataset.baseHeight = (viewport.height / scale).toFixed(4);
     options.onStage?.(`page-${pageNumber}-render-start`);
-    await page.render({
-        canvas,
-        canvasContext: context,
-        viewport,
-        transform: dpr === 1 ? undefined : [dpr, 0, 0, dpr, 0, 0],
-    }).promise;
-    options.onStage?.(`page-${pageNumber}-render-done`);
 
     const textLayerElement = document.createElement("div");
     textLayerElement.className = "textLayer pz-text-layer";
@@ -151,6 +146,27 @@ export async function renderPage(pdf: PdfDocument, pageNumber: number, options: 
     });
     await textLayer.render();
     options.onStage?.(`page-${pageNumber}-text-layer-done`);
+    // Start canvas rendering only after the text layer is ready: text selection must not wait on a
+    // stalled canvas, and starting it earlier would compete with getTextContent for the PDF worker.
+    const renderTask = page.render({
+        canvas,
+        canvasContext: context,
+        viewport,
+        transform: dpr === 1 ? undefined : [dpr, 0, 0, dpr, 0, 0],
+    });
+    try {
+        await Promise.race([
+            renderTask.promise,
+            new Promise((_, reject) => window.setTimeout(() => reject(new Error("canvas render timeout")), 1500)),
+        ]);
+        options.onStage?.(`page-${pageNumber}-render-done`);
+    } catch (error: any) {
+        // A stalled canvas must not block later pages or zoom re-renders; cancel it and keep the text
+        // layer usable instead of holding the PDF.js worker forever.
+        try { renderTask.cancel(); } catch { /* already settled */ }
+        options.onStage?.(`page-${pageNumber}-render-failed`);
+        console.warn("[pdf-zotero] canvas render failed", pageNumber, error?.message || error);
+    }
 
     const overlay = document.createElement("div");
     overlay.className = "pz-overlay";

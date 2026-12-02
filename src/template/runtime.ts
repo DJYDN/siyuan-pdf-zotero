@@ -1,9 +1,12 @@
 import type {NoteTemplate, MatrixRow} from "../types";
 import type {PluginHost} from "../host";
 import {ensureBuiltinTemplates, templateLinkForItem} from "./model";
+import {templateToMarkdown} from "./markdown";
 
 export interface TemplateRenderResult {
     html: string;
+    /** Body converted to SiYuan Markdown; this is what gets written into a note. */
+    markdown: string;
     errors: string[];
 }
 
@@ -188,7 +191,9 @@ export function renderNoteTemplate(host: PluginHost, template: NoteTemplate, ite
             cursor = end + 1;
         }
     }
-    return {html: output, errors};
+    // SiYuan only parses a small whitelist of inline HTML tags, so block markup
+    // has to be turned into Markdown before it can be written into a document.
+    return {html: output, markdown: templateToMarkdown(output), errors};
 }
 
 export function existingTemplateDoc(host: PluginHost, itemKey: string): string {

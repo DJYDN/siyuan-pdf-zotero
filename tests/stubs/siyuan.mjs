@@ -14,7 +14,13 @@ export class Dialog {
         this.element.dataset.testDialog = "1";
         const wrapper = document.createElement("div");
         wrapper.className = "b3-dialog__container";
-        wrapper.innerHTML = String(options.content || "");
+        wrapper.style.width = String(options.width || "auto");
+        wrapper.style.height = String(options.height || "auto");
+        wrapper.dataset.dialogHeight = String(options.height || "auto");
+        const body = document.createElement("div");
+        body.className = "b3-dialog__body";
+        body.innerHTML = String(options.content || "");
+        wrapper.append(body);
         this.element.append(wrapper);
         document.body.append(this.element);
         this.destroyed = false;

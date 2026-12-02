@@ -157,3 +157,73 @@ export function rectStyle(rect: NormalizedRect, width: number, height: number): 
         height: `${rect.h * height}px`,
     };
 }
+
+/** A viewport-space box, as returned by `Range.getClientRects()`. */
+export interface ClientRectBox {
+    left: number;
+    top: number;
+    width: number;
+    height: number;
+}
+
+/** Minimum vertical overlap (share of the shorter box) that puts two rects on one text line. */
+const LINE_OVERLAP_RATIO = 0.45;
+/** Centre distance (share of the taller box) that still counts as one line, for superscripts. */
+const LINE_CENTRE_RATIO = 0.8;
+
+function onSameTextLine(
+    line: {left: number; top: number; right: number; bottom: number},
+    box: {left: number; top: number; right: number; bottom: number},
+): boolean {
+    const shorter = Math.min(line.bottom - line.top, box.bottom - box.top);
+    const taller = Math.max(line.bottom - line.top, box.bottom - box.top);
+    if (shorter <= 0 || taller <= 0) return false;
+    const verticalOverlap = Math.min(line.bottom, box.bottom) - Math.max(line.top, box.top);
+    const centreDistance = Math.abs((line.top + line.bottom) / 2 - (box.top + box.bottom) / 2);
+    // A superscript/subscript fragment barely overlaps the baseline box but its centre sits close
+    // to it, so overlap alone is too strict.
+    const sameLine = verticalOverlap > shorter * LINE_OVERLAP_RATIO || centreDistance < taller * LINE_CENTRE_RATIO;
+    if (!sameLine) return false;
+    // Keep genuinely distant fragments apart: a right-aligned page number on the same line must not
+    // turn the highlight into one band spanning the whole page width.
+    const gap = Math.max(line.left, box.left) - Math.min(line.right, box.right);
+    return gap <= Math.max(6, taller * 0.6);
+}
+
+/**
+ * Collapse per-fragment selection rects into one box per text-line run.
+ *
+ * A range over text that contains superscripts, subscripts or inline formulas returns several
+ * overlapping rects per line (`α`, `β`, `C_PDE`…). Painted with a translucent fill, every overlap
+ * stacked and the highlight turned blotchy — dark patches exactly over the formulas. Merging by
+ * line removes the overlaps (and most of the DOM nodes) so the highlight is one uniform band.
+ */
+export function mergeClientRects(rects: ClientRectBox[]): ClientRectBox[] {
+    const boxes = (rects || [])
+        .filter(rect => rect && rect.width > 0.5 && rect.height > 0.5)
+        .map(rect => ({
+            left: rect.left,
+            top: rect.top,
+            right: rect.left + rect.width,
+            bottom: rect.top + rect.height,
+        }))
+        .sort((a, b) => a.top - b.top || a.left - b.left);
+    const lines: Array<{left: number; top: number; right: number; bottom: number}> = [];
+    for (const box of boxes) {
+        const line = lines.find(candidate => onSameTextLine(candidate, box));
+        if (line) {
+            line.left = Math.min(line.left, box.left);
+            line.top = Math.min(line.top, box.top);
+            line.right = Math.max(line.right, box.right);
+            line.bottom = Math.max(line.bottom, box.bottom);
+            continue;
+        }
+        lines.push({...box});
+    }
+    return lines.map(line => ({
+        left: line.left,
+        top: line.top,
+        width: line.right - line.left,
+        height: line.bottom - line.top,
+    }));
+}

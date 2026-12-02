@@ -3,6 +3,7 @@ import {PLUGIN_DISPLAY_NAME, VERSION} from "../constants";
 import type {PluginHost} from "../host";
 import {fileExists, getPathForFile, hasNodeFs, requireNode, resolveZoteroAttachmentPath} from "../runtime";
 import {citationStyleOptions, openCitationStylePicker} from "./style-picker";
+import {promptText} from "./prompt-dialog";
 import {TRANSLATION_SERVICE_TYPES, defaultTranslationServices} from "../translation/defaults";
 import {TRANSLATION_TARGETS} from "../translation/service";
 import {checkPdf2zhEnvironment, ensurePdf2zhServer, translationOutputDir} from "../translation/pdf2zh";
@@ -12,9 +13,12 @@ import {defaultFormulaOrder, engineConfig, isOcrEngineId, OCR_ENGINE_DEFS, OCR_E
 import {getOcrHealth} from "../ocr/client";
 import type {OcrEngineConfig, OcrEngineId, OcrEngineMap, Settings} from "../types";
 import {openOcrHistory} from "./ocr-history";
-import {openMatrix} from "./matrix-workspace";
+import {makeZoteroThumbnail, openMatrix} from "./matrix-workspace";
 import {openGraph} from "./graph-dialog";
 import {openTemplateManager} from "./template-manager";
+import {openReadingStats} from "./reading-stats";
+import {addAttrViewBlock, addAttrViewKey, getAttrView, setAttrViewBlockAttr} from "../api";
+import {collectColumnSchema} from "../graph/collect";
 import {createNoteFromTemplate} from "../template/notes";
 import {syncTranslationHistory} from "../translation/history";
 import {openDoc2xErrorLogDir, runDoc2xMarkdownAction, runDoc2xParseAction, runDoc2xPdfAction, type Doc2xTarget} from "./doc2x-actions";
@@ -84,6 +88,37 @@ function showDockContextMenu(x: number, y: number, items: DockMenuItem[]): void 
     document.querySelectorAll(".pz-dock-context-menu").forEach(node => node.remove());
     const menu = document.createElement("div");
     menu.className = "pz-dock-context-menu";
+
+    /**
+     * Place a submenu next to its parent row. The submenu is portalled to <body>, so it is never
+     * clipped by the menu box or painted underneath it; here we only compute its coordinates,
+     * flipping left when the right edge would overflow and clamping vertically.
+     */
+    const positionSubmenu = (wrapper: HTMLElement, submenu: HTMLElement) => {
+        const anchor = wrapper.getBoundingClientRect();
+        const margin = 6;
+        submenu.style.display = "block";
+        submenu.style.visibility = "hidden";
+        submenu.style.left = "0px";
+        submenu.style.top = "0px";
+        const box = submenu.getBoundingClientRect();
+        const opensRight = anchor.right + box.width + margin <= window.innerWidth;
+        let left = opensRight ? anchor.right - 2 : anchor.left - box.width + 2;
+        left = Math.max(margin, Math.min(left, window.innerWidth - box.width - margin));
+        let top = anchor.top - 5;
+        if (top + box.height > window.innerHeight - margin) top = window.innerHeight - margin - box.height;
+        if (top < margin) top = margin;
+        submenu.style.left = `${Math.round(left)}px`;
+        submenu.style.top = `${Math.round(top)}px`;
+        submenu.style.visibility = "";
+    };
+
+    /** Close every submenu and drop it from the DOM (they live outside the menu element). */
+    const closeSubmenus = () => {
+        document.querySelectorAll(".pz-dock-context-submenu").forEach(node => node.remove());
+        menu.querySelectorAll(".pz-dock-context-entry.is-open").forEach(node => node.classList.remove("is-open"));
+    };
+
     const appendItems = (container: HTMLElement, entries: DockMenuItem[]) => {
         for (const item of entries) {
             const wrapper = document.createElement("div");
@@ -96,9 +131,21 @@ function showDockContextMenu(x: number, y: number, items: DockMenuItem[]): void 
             button.addEventListener("click", (event) => {
                 event.stopPropagation();
                 if (item.children?.length) {
-                    wrapper.classList.toggle("is-open");
+                    const wasOpen = wrapper.classList.contains("is-open");
+                    closeSubmenus();
+                    if (wasOpen) return;
+                    wrapper.classList.add("is-open");
+                    // Portal to <body>: a nested panel would be clipped by the menu box and would
+                    // paint underneath the sibling rows that follow it.
+                    const submenu = document.createElement("div");
+                    submenu.className = "pz-dock-context-submenu";
+                    appendItems(submenu, item.children);
+                    submenu.addEventListener("click", subEvent => subEvent.stopPropagation());
+                    document.body.append(submenu);
+                    positionSubmenu(wrapper, submenu);
                     return;
                 }
+                closeSubmenus();
                 menu.remove();
                 if (item.disabled || !item.action) return;
                 void Promise.resolve(item.action()).catch((error: any) => {
@@ -106,12 +153,6 @@ function showDockContextMenu(x: number, y: number, items: DockMenuItem[]): void 
                 });
             });
             wrapper.append(button);
-            if (item.children?.length) {
-                const submenu = document.createElement("div");
-                submenu.className = "pz-dock-context-submenu";
-                appendItems(submenu, item.children);
-                wrapper.append(submenu);
-            }
             container.append(wrapper);
         }
     };
@@ -121,7 +162,10 @@ function showDockContextMenu(x: number, y: number, items: DockMenuItem[]): void 
     menu.style.left = `${Math.max(6, Math.min(window.innerWidth - rect.width - 6, x))}px`;
     menu.style.top = `${Math.max(6, Math.min(window.innerHeight - rect.height - 6, y))}px`;
     const close = (event: PointerEvent) => {
-        if (menu.contains(event.target as Node)) return;
+        const target = event.target as Node;
+        // Submenus are portalled to <body>, so they must be checked separately from the menu box.
+        if (menu.contains(target) || (target instanceof Element && target.closest(".pz-dock-context-submenu"))) return;
+        closeSubmenus();
         menu.remove();
         document.removeEventListener("pointerdown", close, true);
     };
@@ -158,6 +202,22 @@ function formatTime(ts: number): string {
 type DockView = "reading" | "recent" | "translations" | "zotero";
 const DOCK_VIEW_KEY = "pdf-zotero-dock-view";
 const storedDockView = localStorage.getItem(DOCK_VIEW_KEY);
+
+/** Items ticked with Ctrl/⌘ click; the bulk action bar reads this. */
+const dockSelection = new Set<string>();
+
+/**
+ * Journal rank for one Zotero item (F2). The journal name only exists inside the CSL payload, and
+ * easyScholar results are cached per normalized journal name, so both hops are needed.
+ */
+function readJournalCache(host: PluginHost, itemKey: string): Record<string, string> {
+    const item = (host.store.state.zotero.items || []).find(entry => entry.key === itemKey);
+    const csl = item?.csl || {};
+    const journal = String(csl["container-title"] || csl["collection-title"] || "").trim();
+    if (!journal) return {};
+    return host.store.journalEntry(normalizeJournalName(journal))?.fields || {};
+}
+
 const dockFilter: {query: string; collection: string; view: DockView; parseFilter: "all" | "parse" | "translate"} = {
     query: "",
     collection: "",
@@ -165,6 +225,8 @@ const dockFilter: {query: string; collection: string; view: DockView; parseFilte
     view: storedDockView === "recent" || storedDockView === "zotero" || storedDockView === "translations" ? storedDockView : "reading",
 };
 let dockSearchTimer = 0;
+/** True while an IME composition is active in the Zotero search box. */
+let dockComposing = false;
 let settingsDialog: Dialog | null = null;
 
 export function renderDock(host: PluginHost, element: HTMLElement): void {
@@ -241,8 +303,8 @@ export function renderDock(host: PluginHost, element: HTMLElement): void {
             },
             {
                 label: remark ? "编辑简记…" : "添加简记…",
-                action: () => {
-                    const next = window.prompt("简记（留空清除）", remark);
+                action: async () => {
+                    const next = await promptText({title: "文献简记", value: remark, placeholder: "留空则清除备注"});
                     if (next === null) return;
                     host.store.setItemRemark(key, next);
                     void host.store.save();
@@ -257,11 +319,26 @@ export function renderDock(host: PluginHost, element: HTMLElement): void {
         const ratio = progressOf(stat);
         const status = READING_STATUS_LABEL[statusForStat(host.store, stat)];
         const percent = Math.round(ratio * 100);
+        // Journal rank comes from the easyScholar cache; empty when no key or no lookup yet.
+        const journalFields = readJournalCache(host, item.key);
+        const rankBits = ["影响因子", "JCR分区", "中科院分区"]
+            .map(label => {
+                const value = journalFields[label];
+                if (!value) return "";
+                return `${label === "影响因子" ? "IF" : label} ${value}`;
+            })
+            .filter(Boolean);
+        const rankHtml = rankBits.length ? `<div class="pz-item-rank">${escapeHtml(rankBits.join(" · "))}</div>` : "";
         return `
-<button draggable="true" class="pz-list-item${host.store.isZoteroItemPinned(item.key) ? " is-pinned" : ""}" data-zotero-key="${escapeHtml(item.key)}" title="打开该文献的 PDF 附件">
+<button draggable="true" class="pz-list-item has-cover${host.store.isZoteroItemPinned(item.key) ? " is-pinned" : ""}${dockSelection.has(item.key) ? " is-checked" : ""}" data-zotero-key="${escapeHtml(item.key)}" title="打开该文献的 PDF 附件（Ctrl/⌘ 点击多选）">
+  <span class="pz-item-check" aria-hidden="true">${dockSelection.has(item.key) ? "✓" : ""}</span>
+  <span class="pz-item-cover" data-cover-key="${escapeHtml(item.key)}"></span>
+  <span class="pz-item-body">
   <div class="pz-item-title">${host.store.isZoteroItemPinned(item.key) ? '<span class="pz-pin-badge">📌</span>' : ""}${escapeHtml(item.title || "(无标题)")}</div>
   ${ratio > 0 ? progressHtml(ratio, `阅读进度 ${percent}%`) : ""}
+  ${rankHtml}
   <div class="pz-item-foot"><span class="pz-item-meta">${escapeHtml(item.creators.join("; ") || "未知作者")}${item.year ? ` · ${escapeHtml(item.year)}` : ""} · ${status}${ratio > 0 ? ` ${percent}%` : ""}${readingMetaText(stat)}</span>${ratingHtml(item.key)}</div>
+  </span>
 </button>`;
     };
     const zoteroItems = filteredItems.slice(0, ZOTERO_BATCH).map(zoteroItemHtml).join("");
@@ -450,9 +527,27 @@ export function renderDock(host: PluginHost, element: HTMLElement): void {
     <input class="b3-text-field fn__block" data-role="zotero-search" placeholder="搜索标题、作者、年份或 DOI" value="${escapeHtml(dockFilter.query)}" />
     <select class="b3-select fn__block" data-role="zotero-collection">${collectionOptions}</select>
   </div>
+  <div class="pz-bulk-bar" data-role="bulk-bar"${dockSelection.size ? "" : " hidden"}>
+    <span class="pz-bulk-count">已选 ${dockSelection.size} 篇</span>
+    <button data-act="bulk-collect" title="加入收藏数据库">⭐ 收藏</button>
+    <button data-act="bulk-graph" title="用选中的第一篇建立文献网络">🕸 网络</button>
+    <button data-act="bulk-clear">取消</button>
+  </div>
   <div class="pz-list pz-zotero-list" data-role="zotero-list">${zoteroItems || `<div class="pz-dock-empty"><strong>没有匹配的文献</strong><span>请刷新 Zotero 或调整搜索条件。</span></div>`}</div>
   <details class="pz-dock-runtime"><summary>连接信息</summary><div class="pz-muted">Node fs ${fsAvailable ? "可用" : "不可用"} · Electron webUtils ${hasWebUtils ? "可用" : "不可用"}<br>${escapeHtml(state.settings.zoteroDataDir || "未设置数据目录")}</div></details>
 </section>`;
+
+    // A refresh replaces the whole dock subtree. Capture the focused control and the search caret
+    // first: the debounced search refresh used to rebuild the input, which dropped focus after every
+    // keystroke and forced the user to click back into the box to keep typing.
+    const focusedBefore = document.activeElement as HTMLElement | null;
+    const focusRole = focusedBefore && focusedBefore !== element && element.contains(focusedBefore)
+        ? String(focusedBefore.dataset?.role || "") : "";
+    const focusCaret = focusRole === "zotero-search" ? {
+        start: (focusedBefore as HTMLInputElement).selectionStart,
+        end: (focusedBefore as HTMLInputElement).selectionEnd,
+    } : null;
+    const listScrollTop = element.querySelector<HTMLElement>(".pz-list")?.scrollTop || 0;
 
     element.innerHTML = `
 <div class="pz-dock-head">
@@ -466,11 +561,26 @@ export function renderDock(host: PluginHost, element: HTMLElement): void {
   <button data-act="insert-citation" title="在正文插入 Zotero 引文"><span class="pz-act-icon">✎</span>插入引文</button>
   <button data-act="ocr-menu" title="OCR：识别剪贴板 / 历史"><span class="pz-act-icon">🔍</span>OCR</button>
   <button data-act="open-template-manager" title="管理默认笔记模板"><span class="pz-act-icon">📝</span>笔记模板</button>
+  <button data-act="open-reading-stats" title="阅读时长与文献分布统计"><span class="pz-act-icon">📈</span>阅读统计</button>
 </div>
 ${tabs}
 ${dockFilter.view === "reading" ? readingView : dockFilter.view === "recent" ? recentView : dockFilter.view === "translations" ? translationsView : zoteroView}`;
 
-    element.querySelector<HTMLInputElement>('[data-role="zotero-search"]')?.addEventListener("input", (event) => {
+    const searchInput = element.querySelector<HTMLInputElement>('[data-role="zotero-search"]');
+    // The debounced refresh replaces this input. If it fires mid-composition the IME candidate
+    // window is destroyed, so hold the refresh until the composition commits.
+    searchInput?.addEventListener("compositionstart", () => {
+        dockComposing = true;
+    });
+    searchInput?.addEventListener("compositionend", () => {
+        dockComposing = false;
+        if (!searchInput) return;
+        dockFilter.query = searchInput.value;
+        window.clearTimeout(dockSearchTimer);
+        dockSearchTimer = window.setTimeout(() => host.refreshDock(), 60);
+    });
+    searchInput?.addEventListener("input", (event) => {
+        if (dockComposing || (event as InputEvent).isComposing) return;
         dockFilter.query = (event.target as HTMLInputElement).value;
         window.clearTimeout(dockSearchTimer);
         dockSearchTimer = window.setTimeout(() => host.refreshDock(), 260);
@@ -484,6 +594,24 @@ ${dockFilter.view === "reading" ? readingView : dockFilter.view === "recent" ? r
         dockFilter.parseFilter = value === "parse" || value === "translate" ? value : "all";
         host.refreshDock();
     });
+    /** Lazily resolve list thumbnails so opening the dock stays fast. */
+    const fillMissingCovers = async (): Promise<void> => {
+        const placeholders = Array.from(element.querySelectorAll<HTMLElement>(".pz-item-cover[data-cover-key]:empty"));
+        for (const holder of placeholders) {
+            const key = holder.dataset.coverKey || "";
+            if (!key) continue;
+            let url: string | null = null;
+            try {
+                url = await makeZoteroThumbnail(host, key);
+            } catch {
+                url = null;
+            }
+            if (!holder.isConnected) continue;
+            if (url) holder.innerHTML = `<img src="${url}" alt="" loading="lazy">`;
+            else holder.remove();
+        }
+    };
+
     const zoteroList = element.querySelector<HTMLElement>('[data-role="zotero-list"]');
     if (zoteroList) {
         let rendered = Math.min(filteredItems.length, ZOTERO_BATCH);
@@ -496,9 +624,87 @@ ${dockFilter.view === "reading" ? readingView : dockFilter.view === "recent" ? r
             zoteroList.insertAdjacentHTML("beforeend", next.map(zoteroItemHtml).join(""));
             rendered += next.length;
             loading = false;
+            void fillMissingCovers();
         };
         zoteroList.addEventListener("scroll", loadMore, {passive: true});
+        void fillMissingCovers();
     }
+
+    /**
+     * Bulk collect (F4): append every ticked Zotero item to the configured SiYuan database.
+     * Uses the same column schema as the graph view so both entry points stay identical.
+     */
+    const bulkCollectToDatabase = async (): Promise<void> => {
+        const blockId = String(host.store.state.settings.graphCollectDatabaseBlockId || "").trim();
+        if (!blockId) {
+            showMessage("还没有设置收藏数据库：请在 设置 › 高级 里填入数据库块 ID", 5000, "error");
+            return;
+        }
+        const keys = Array.from(dockSelection);
+        if (!keys.length) return;
+        let info = await getAttrView(blockId);
+        const missing = collectColumnSchema().filter(([name]) => !info.fields.some(field => field.name.trim() === name));
+        if (missing.length) {
+            const anchor = info.fields[info.fields.length - 1]?.id || "";
+            for (const [name, type] of missing) {
+                try {
+                    await addAttrViewKey(info.avId, name, type, anchor);
+                } catch (error) {
+                    console.warn(`[pdf-zotero] 新建列「${name}」失败`, error);
+                }
+            }
+            info = await getAttrView(blockId);
+        }
+        const primary = info.fields.find(field => field.type === "block") ?? info.fields[0];
+        const texts = new Set(info.rows.map(row => {
+            const value = row.cells[primary?.id ?? ""];
+            return String(value?.block?.content ?? value?.text?.content ?? "").trim();
+        }));
+        let added = 0;
+        let skipped = 0;
+        for (const key of keys) {
+            const item = (host.store.state.zotero.items || []).find(entry => entry.key === key);
+            if (!item) continue;
+            const title = String(item.title || item.key).slice(0, 200);
+            if (texts.has(title)) {
+                skipped += 1;
+                continue;
+            }
+            try {
+                const beforeIds = new Set((await getAttrView(blockId)).rows.map(row => row.id));
+                await addAttrViewBlock(info.avId, blockId, title);
+                const after = await getAttrView(blockId);
+                const row = after.rows.find(candidate => !beforeIds.has(candidate.id));
+                if (!row?.id) continue;
+                texts.add(title);
+                added += 1;
+                const writes: Array<[string, string, boolean]> = [
+                    ["作者", (item.creators || []).join("; "), false],
+                    ["年份", item.year || "", true],
+                    ["DOI", item.doi ? `https://doi.org/${item.doi}` : "", false],
+                ];
+                for (const [name, value, numeric] of writes) {
+                    if (!value) continue;
+                    const column = after.fields.find(field => field.name.trim() === name);
+                    if (!column) continue;
+                    const payload = numeric
+                        ? {number: {content: Number(value) || 0, isNotEmpty: true}}
+                        : {[column.type]: {content: String(value)}};
+                    try {
+                        await setAttrViewBlockAttr(info.avId, blockId, row.id, column.id, payload);
+                    } catch {
+                        // A single cell must not abort the batch.
+                    }
+                }
+            } catch (error) {
+                console.warn(`[pdf-zotero] 批量收藏「${title}」失败`, error);
+            }
+        }
+        dockSelection.clear();
+        showMessage(`已收藏 ${added} 篇${skipped ? `，跳过 ${skipped} 篇（已存在）` : ""}`, 4000);
+        host.refreshDock();
+    };
+
     element.addEventListener("dragstart", (event) => {
         const target = (event.target as HTMLElement).closest<HTMLElement>("[data-zotero-key],[data-attachment-id]");
         if (!target || !event.dataTransfer) return;
@@ -506,6 +712,19 @@ ${dockFilter.view === "reading" ? readingView : dockFilter.view === "recent" ? r
         else if (target.dataset.attachmentId) event.dataTransfer.setData("text/plain", `pz-pdf:${target.dataset.attachmentId}`);
     });
     element.onclick = async (event) => {
+        // Ctrl/⌘ click toggles a paper into the bulk selection instead of opening it.
+        const zoteroRow = (event.target as HTMLElement).closest<HTMLElement>("[data-zotero-key]");
+        if (zoteroRow && (event.ctrlKey || event.metaKey)) {
+            event.preventDefault();
+            event.stopPropagation();
+            const key = zoteroRow.dataset.zoteroKey || "";
+            if (key) {
+                if (dockSelection.has(key)) dockSelection.delete(key);
+                else dockSelection.add(key);
+                host.refreshDock();
+            }
+            return;
+        }
         const ratingTarget = (event.target as HTMLElement).closest<HTMLElement>("i[data-rating]");
         const ratingHolder = ratingTarget?.closest<HTMLElement>("[data-meta-key]");
         if (ratingTarget && ratingHolder) {
@@ -547,6 +766,20 @@ ${dockFilter.view === "reading" ? readingView : dockFilter.view === "recent" ? r
                 host.refreshDock();
             } else if (action === "open-template-manager") {
                 openTemplateManager(host);
+            } else if (action === "open-reading-stats") {
+                openReadingStats(host);
+            } else if (action === "bulk-clear") {
+                dockSelection.clear();
+                host.refreshDock();
+            } else if (action === "bulk-collect") {
+                await bulkCollectToDatabase();
+            } else if (action === "bulk-graph") {
+                const first = Array.from(dockSelection)[0];
+                if (!first) return;
+                const item = (host.store.state.zotero.items || []).find(entry => entry.key === first);
+                dockSelection.clear();
+                host.refreshDock();
+                if (item) openGraph(host, {doi: item.doi, title: item.title});
             } else if (action === "open-matrix") {
                 openMatrix(host);
             } else if (action === "open-graph") {
@@ -776,6 +1009,29 @@ ${dockFilter.view === "reading" ? readingView : dockFilter.view === "recent" ? r
         ]);
     };
     element.addEventListener("contextmenu", onDockContextMenu, true);
+
+    // Restore scroll and focus/caret after the rebuild so typing and reading keep their place.
+    if (listScrollTop > 0) {
+        const list = element.querySelector<HTMLElement>(".pz-list");
+        if (list) list.scrollTop = listScrollTop;
+    }
+    if (focusRole) {
+        const restore = element.querySelector<HTMLElement>(`[data-role="${focusRole}"]`);
+        if (restore) {
+            restore.focus({preventScroll: true});
+            const caretHost = restore as HTMLInputElement | HTMLTextAreaElement;
+            // Duck-typed so this also works where the DOM globals are not exposed (tests, webviews).
+            if (focusCaret && typeof caretHost.setSelectionRange === "function" && typeof caretHost.value === "string") {
+                const start = focusCaret.start ?? caretHost.value.length;
+                const end = focusCaret.end ?? start;
+                try {
+                    caretHost.setSelectionRange(start, end);
+                } catch {
+                    // Some input types reject setSelectionRange; focus alone is still an improvement.
+                }
+            }
+        }
+    }
 
 }
 

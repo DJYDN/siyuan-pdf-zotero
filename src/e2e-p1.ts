@@ -204,6 +204,9 @@ export async function runP1E2E(
         }
         step("pdf-imported", {attachmentId: attachment.id, path: attachment.path});
         await plugin.openAttachmentAsync(attachment, 1);
+        // The automated Electron window may be occluded; keep PDF.js' timers pumping instead of
+        // relying on a throttled requestAnimationFrame.
+        (window as any).__pzForceRafFallback = true;
         const reader = await waitFor(() => visibleReader(attachment.id), 15000);
         await sleep(1500);
         step("reader-dom", {
@@ -215,6 +218,14 @@ export async function runP1E2E(
             renderStage: reader.dataset.pzRenderStage || "",
             text: (reader.textContent || "").slice(0, 300),
         });
+        // Rendering is progressive/virtualized: navigate to the last page like a user instead of
+        // assuming every page is pre-rendered while the reader sits on page 1.
+        const lastPageInput = reader.querySelector<HTMLInputElement>('[data-role="page"]');
+        if (lastPageInput) {
+            lastPageInput.value = "5";
+            lastPageInput.dispatchEvent(new Event("change", {bubbles: true}));
+        }
+        await sleep(400);
         await waitFor(() => reader.querySelector('.pz-page[data-page="5"] .pz-text-layer span'), 20000);
         step("pdf-rendered", {
             pages: reader.querySelectorAll(".pz-page").length,
@@ -223,6 +234,15 @@ export async function runP1E2E(
             linkBoxes: reader.querySelectorAll(".pz-link-box").length,
         });
         const firstPage = reader.querySelector<HTMLElement>('.pz-page[data-page="1"]')!;
+        // Return to page 1 before the wheel-zoom check: the reader re-renders the current page on zoom,
+        // and leaving it on page 5 made the "page 1 replaced" assertion depend on background rendering.
+        const backInput = reader.querySelector<HTMLInputElement>('[data-role="page"]');
+        if (backInput) {
+            backInput.value = "1";
+            backInput.dispatchEvent(new Event("change", {bubbles: true}));
+        }
+        await sleep(500);
+        await waitFor(() => reader.querySelector('.pz-page[data-page="1"] .pz-text-layer span'), 20000);
         const outputScale = Number(firstPage.dataset.outputScale || 0);
         if (outputScale < 1.75) throw new Error(`PDF canvas output scale is too low: ${outputScale}`);
         const zoomLabel = reader.querySelector<HTMLElement>('[data-role="zoom"]')!;
@@ -240,7 +260,7 @@ export async function runP1E2E(
         await waitFor(() => {
             const rerenderedPage = reader.querySelector<HTMLElement>('.pz-page[data-page="1"]');
             return rerenderedPage && rerenderedPage !== firstPage && rerenderedPage.dataset.outputScale ? rerenderedPage : null;
-        }, 10000);
+        }, 30000);
         await waitFor(() => reader.querySelector('.pz-page[data-page="5"] .pz-text-layer span'), 20000);
         step("hidpi-wheel-zoom", {outputScale, before: zoomBeforeWheel, after: zoomLabel.textContent});
         const topbar = reader.querySelector<HTMLElement>(".pz-topbar");
@@ -280,7 +300,10 @@ export async function runP1E2E(
         document.querySelectorAll(".pz-format-menu").forEach(item => item.remove());
 
         const pageWidthBeforeSide = reader.querySelector<HTMLElement>('.pz-page[data-page="1"]')?.getBoundingClientRect().width || 0;
-        reader.querySelector<HTMLElement>('[data-act="outline"]')?.click();
+        // The outline lives inside the side panel now; open the panel and select its tab.
+        reader.querySelector<HTMLElement>('[data-act="panel"]')?.click();
+        await sleep(150);
+        reader.querySelector<HTMLElement>('[data-side="outline"]')?.click();
         await waitFor(() => reader.querySelectorAll(".pz-outline-item").length > 0, 6000).catch((): any => undefined);
         await sleep(250);
         const pageWidthWithSide = reader.querySelector<HTMLElement>('.pz-page[data-page="1"]')?.getBoundingClientRect().width || 0;

@@ -211,6 +211,14 @@ export interface Settings {
     translationTargetLang: string;
     /** Shared default target language for every translation entry point. */
     translationDefaultTargetLang: string;
+    /**
+     * Block id of a SiYuan database the graph view appends collected papers to.
+     * The kernel has no "create database" API, so the database is created by hand once and
+     * this points at it.
+     */
+    graphCollectDatabaseBlockId: string;
+    /** Optional Semantic Scholar key; without it the shared anonymous pool throttles hard. */
+    semanticScholarApiKey: string;
     translationShowOriginal: boolean;
     translationActiveServiceId: string;
     translationServices: TranslationServiceConfig[];
@@ -302,6 +310,19 @@ export interface Settings {
     qaTitle: string;
     qaModelId: string;
     qaContextPages: number;
+    /**
+     * Rough context window of the configured model, in tokens. Used to budget how much of the PDF
+     * is sent: unknown windows cannot be queried from the API, so the user picks a tier.
+     */
+    qaContextWindow: number;
+    /**
+     * Optional plugin-owned AI provider. When base URL + model + key are all set the QA panel uses
+     * it instead of SiYuan's global AI configuration.
+     */
+    pluginAiBaseUrl: string;
+    pluginAiApiKey: string;
+    pluginAiModel: string;
+    pluginAiProtocol: "openai" | "openai-responses" | "anthropic";
     qaHistoryDays: number;
     qaKnowledgeMode: "auto" | "pdf";
     qaSessionListPlacement: "panel" | "drawer";
@@ -451,12 +472,26 @@ export interface QaMessage {
     text: string;
     createdAt: number;
     sources: number[];
+    /**
+     * Pages the model cited that were never part of the prompt (or are out of range). They are kept
+     * for display but must never become clickable citations.
+     */
+    unverifiedSources?: number[];
+    /** Verified citations to other PDFs within the bound research project. */
+    projectSources?: Array<{attachmentId: string; page: number}>;
+    unverifiedProjectSources?: Array<{attachmentId: string; page: number}>;
     attachments: QaAttachment[];
+    /** A question whose turn produced no answer; kept in the transcript so it can be retried. */
+    failed?: boolean;
+    /** Failure message shown next to a failed question. */
+    error?: string;
 }
 
 export interface QaThread {
     id: string;
     attachmentId: string;
+    /** Frozen on the first question; a conversation never silently changes research project. */
+    projectId?: string;
     fingerprint: string;
     title: string;
     pinned?: boolean;
@@ -628,6 +663,8 @@ export interface PersistedState {
     qaConversations: Record<string, QaConversation>;
     qaThreads: Record<string, QaThread>;
     qaActiveThread: Record<string, string>;
+    /** Project-scoped, provenance-backed research knowledge; separate from PDF chat transcripts. */
+    knowledge: import("./qa/knowledge").KnowledgeState;
     settings: Settings;
     citations: Record<string, CitationRecord>;
     references: Record<string, ReferencesBlock>;

@@ -34,6 +34,14 @@ interface ProviderModel {
     name: string;
 }
 
+/** The subset of plugin settings the provider needs; passed in to avoid a global hook. */
+export interface PluginAiSettings {
+    pluginAiBaseUrl?: string;
+    pluginAiApiKey?: string;
+    pluginAiModel?: string;
+    pluginAiProtocol?: string;
+}
+
 function providerModels(provider: ProviderConfig): ProviderModel[] {
     return (provider.models || []).map((item: any) => {
         if (typeof item === "string") return {id: item, name: item};
@@ -43,12 +51,41 @@ function providerModels(provider: ProviderConfig): ProviderModel[] {
     }).filter(item => item.id || item.name);
 }
 
-function selectProvider(configuredModel: string): {provider: ProviderConfig; model: string} {
+/**
+ * Provider from the plugin's own settings, when the user configured one.
+ * Returns null when the fields are incomplete, so callers fall back to SiYuan's built-in AI.
+ */
+function pluginProvider(settings?: PluginAiSettings): {provider: ProviderConfig; model: string} | null {
+    if (!settings) return null;
+    const baseURL = String(settings.pluginAiBaseUrl || "").trim();
+    const model = String(settings.pluginAiModel || "").trim();
+    const apiKey = String(settings.pluginAiApiKey || "").trim();
+    if (!baseURL || !model || !apiKey) return null;
+    return {
+        provider: {
+            id: "plugin-ai",
+            displayName: "插件自定义 AI",
+            baseURL,
+            apiKey,
+            protocol: String(settings.pluginAiProtocol || "openai"),
+            authType: "apikey",
+            models: [{id: model, name: model}],
+            enabled: true,
+        },
+        model,
+    };
+}
+
+function selectProvider(configuredModel: string, settings?: PluginAiSettings): {provider: ProviderConfig; model: string} {
+    // The plugin's own provider wins when configured, so users are not forced to wire the key into
+    // SiYuan's global AI settings. Falls through to SiYuan's providers otherwise.
+    const custom = pluginProvider(settings);
+    if (custom) return custom;
     const ai = (window as any).siyuan?.config?.ai || {};
     const providers = (Array.isArray(ai.providers) ? ai.providers : [])
         .filter((item: ProviderConfig) => item && item.enabled !== false) as ProviderConfig[];
     if (!providers.length) {
-        throw new Error("思源尚未配置 AI provider");
+        throw new Error("未配置 AI：请在插件设置 › PDF 问答 填入 API 地址与 Key，或在思源设置 › AI 中配置");
     }
     const selected = String(configuredModel || ai.agent?.modelId || ai.editing?.modelId || "").trim();
     let provider: ProviderConfig | undefined;
@@ -211,20 +248,32 @@ function buildPrompt(options: GenerateOptions, existingPaths: string[]): string 
     ].join("\n");
 }
 
+export interface ChatBudget {
+    /**
+     * Output token budget. Reasoning models spend part of this on their internal reasoning before
+     * emitting content, so JSON-shaped tasks need a larger budget than plain prose answers.
+     */
+    maxTokens?: number;
+}
+
 export async function chatWithSiyuanAI(
     messages: Array<{role: "system" | "user" | "assistant"; content: string}>,
     modelId = "",
+    pluginAi?: PluginAiSettings,
+    budget?: ChatBudget,
 ): Promise<string> {
-    const {provider, model} = selectProvider(modelId);
+    const {provider, model} = selectProvider(modelId, pluginAi);
     const protocol = String(provider.protocol || "openai");
     const headers = providerHeaders(provider);
     const system = messages.find(item => item.role === "system")?.content || "";
     const chatMessages = messages.filter(item => item.role !== "system");
+    const requested = Number(budget?.maxTokens) || 2400;
+    const maxTokens = Math.max(256, Math.min(16000, Math.floor(requested)));
     let data: any;
     if (protocol === "anthropic") {
         data = await postJson(url(provider.baseURL, "/messages"), headers, {
             model,
-            max_tokens: 2400,
+            max_tokens: maxTokens,
             temperature: 0.2,
             system,
             messages: chatMessages.map(item => ({role: item.role, content: item.content})),
@@ -237,18 +286,23 @@ export async function chatWithSiyuanAI(
                 ...chatMessages.map(item => ({role: item.role, content: [{type: "input_text", text: item.content}]})),
             ],
             temperature: 0.2,
-            max_output_tokens: 2400,
+            max_output_tokens: maxTokens,
         });
     } else {
         data = await postJson(url(provider.baseURL, "/chat/completions"), headers, {
             model,
             messages,
             temperature: 0.2,
-            max_tokens: 2400,
+            max_tokens: maxTokens,
         });
     }
     const text = responseText(protocol, data).trim();
-    if (!text) throw new Error("AI 返回空内容");
+    if (!text) {
+        // Reasoning models can burn the whole budget on `reasoning_content` and return no content.
+        const finish = String(data?.choices?.[0]?.finish_reason || data?.stop_reason || "");
+        const reasoning = String(data?.choices?.[0]?.message?.reasoning_content || "").length;
+        throw new Error(`AI 返回空内容${finish ? `（finish_reason=${finish}` : "（"}${reasoning ? `，推理内容 ${reasoning} 字符被输出上限截断` : ""}${finish || reasoning ? "）" : ""}`);
+    }
     return text;
 }
 
@@ -256,17 +310,21 @@ export async function chatWithSiyuanAIStream(
     messages: Array<{role: "system" | "user" | "assistant"; content: string}>,
     modelId: string,
     onDelta: (delta: string, full: string) => void,
+    pluginAi?: PluginAiSettings,
 ): Promise<string> {
-    const {provider, model} = selectProvider(modelId);
+    const {provider, model} = selectProvider(modelId, pluginAi);
     const protocol = String(provider.protocol || "openai");
     const headers = providerHeaders(provider);
     const system = messages.find(item => item.role === "system")?.content || "";
     const chatMessages = messages.filter(item => item.role !== "system");
+    // This is the interactive Q&A path. Reasoning-capable providers can spend the old 2400-token
+    // allowance entirely on hidden reasoning, yielding no answer at all even for a short question.
+    const maxTokens = 8192;
     let endpoint = url(provider.baseURL, "/chat/completions");
     let body: Record<string, any>;
     if (protocol === "anthropic") {
         endpoint = url(provider.baseURL, "/messages");
-        body = {model, max_tokens: 2400, temperature: 0.2, system, stream: true, messages: chatMessages};
+        body = {model, max_tokens: maxTokens, temperature: 0.2, system, stream: true, messages: chatMessages};
     } else if (protocol === "openai-responses") {
         endpoint = url(provider.baseURL, "/responses");
         body = {
@@ -277,10 +335,10 @@ export async function chatWithSiyuanAIStream(
                 ...chatMessages.map(item => ({role: item.role, content: [{type: "input_text", text: item.content}]})),
             ],
             temperature: 0.2,
-            max_output_tokens: 2400,
+            max_output_tokens: maxTokens,
         };
     } else {
-        body = {model, stream: true, messages, temperature: 0.2, max_tokens: 2400};
+        body = {model, stream: true, messages, temperature: 0.2, max_tokens: maxTokens};
     }
     const response = await fetch(endpoint, {
         method: "POST",
@@ -341,7 +399,7 @@ export async function chatWithSiyuanAIStream(
         // Some OpenAI-compatible gateways ignore stream:true and return a
         // normal JSON response. Keep the UI feeling live by revealing the
         // completed answer in small chunks instead of one final block.
-        const fallback = await chatWithSiyuanAI(messages, modelId);
+        const fallback = await chatWithSiyuanAI(messages, modelId, pluginAi, {maxTokens});
         const chunks = fallback.match(/[\s\S]{1,24}/g) || [fallback];
         let visible = "";
         for (const chunk of chunks) {

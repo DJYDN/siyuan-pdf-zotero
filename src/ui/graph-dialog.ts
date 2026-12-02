@@ -1,6 +1,11 @@
 import {showMessage} from "siyuan";
+import {addAttrViewBlock, addAttrViewKey, getAttrView, setAttrViewBlockAttr} from "../api";
+import {activeTranslationService} from "../translation/defaults";
+import {translateText} from "../translation/service";
 import type {PluginHost} from "../host";
-import {buildGraph, expandFromNode, type SeedInput} from "../graph/openalex";
+import {buildGraph, expandFromNode, fetchPaperTopics, type SeedInput} from "../graph/openalex";
+import {fetchSemanticScholar, type S2Paper} from "../graph/semanticscholar";
+import {buildCollectColumns, cellValue, collectColumnSchema, isEmptyColumn} from "../graph/collect";
 import {layoutGraph} from "../graph/layout";
 import {findLocalTarget} from "../graph/local-match";
 import {nodeColor} from "../graph/similarity";
@@ -11,6 +16,8 @@ const CANVAS_WIDTH = 1000;
 const CANVAS_HEIGHT = 680;
 /** Graphs are expensive (three OpenAlex calls + layout); keep recent ones in memory. */
 const graphCache = new Map<string, GraphData>();
+/** Semantic Scholar enrichment per work id; null means "asked and got nothing". */
+const s2Cache = new Map<string, S2Paper | null>();
 
 function escapeHtml(text: string): string {
     return text.replace(/[&<>"']/g, ch => ({"&": "&amp;", "<": "&lt;", ">": "&gt;", "\"": "&quot;", "'": "&#39;"}[ch] as string));
@@ -68,6 +75,8 @@ export function openGraph(host: PluginHost, seed: SeedInput = {}): void {
     let panY = 0;
     let dragging = false;
     let dragMoved = false;
+    let suppressNextClick = false;
+    let pointerId: number | null = null;
     let dragNodeId = "";
     let dragStart = {x: 0, y: 0, panX: 0, panY: 0, nodeX: 0, nodeY: 0};
     let busy = false;
@@ -114,6 +123,7 @@ export function openGraph(host: PluginHost, seed: SeedInput = {}): void {
         <span>节点大小 = 被引次数</span><span>颜色 = 年份（越深越新）</span><span>距离 = 共被引相似度</span><span>悬停高亮 · 双击打开</span>
       </div>
     </aside>
+    <div class="pz-graph-split" data-split="left" title="拖动调节左栏宽度"></div>
     <div class="pz-graph-canvas" data-role="graph-canvas">
       <div class="pz-graph-start-overlay">
         <div class="pz-graph-start" data-role="graph-start">
@@ -124,7 +134,13 @@ export function openGraph(host: PluginHost, seed: SeedInput = {}): void {
       </div>
       <div class="pz-graph-scale" data-role="graph-scale" hidden>
         <span data-role="scale-min"></span>
-        <div class="pz-graph-scale-bar" data-role="scale-bar"></div>
+        <div class="pz-graph-scale-track" data-role="scale-track">
+          <div class="pz-graph-scale-bar" data-role="scale-bar"></div>
+          <div class="pz-graph-scale-mask" data-role="scale-mask-left"></div>
+          <div class="pz-graph-scale-mask" data-role="scale-mask-right"></div>
+          <button class="pz-graph-scale-handle" data-scale-handle="from" title="拖动调整起始年份"></button>
+          <button class="pz-graph-scale-handle" data-scale-handle="to" title="拖动调整结束年份"></button>
+        </div>
         <span data-role="scale-max"></span>
         <em>年份</em>
       </div>
@@ -135,6 +151,7 @@ export function openGraph(host: PluginHost, seed: SeedInput = {}): void {
       </div>
       <div class="pz-graph-tip" data-role="graph-tip" hidden></div>
     </div>
+    <div class="pz-graph-split" data-split="right" title="拖动调节右栏宽度"></div>
     <aside class="pz-graph-detail" data-role="graph-detail"><div class="pz-graph-hint">点击节点查看详情</div></aside>
   </div>
   <div class="pz-graph-resize" data-resize="n"></div>
@@ -150,9 +167,18 @@ export function openGraph(host: PluginHost, seed: SeedInput = {}): void {
 
     const root = overlay.querySelector<HTMLElement>(".pz-graph-window")!;
     const windowEl = root;
+    let resizeObserver: ResizeObserver | null = null;
+    let selectionHandler: ((event: MouseEvent) => void) | null = null;
+    let outsideDismissHandler: ((event: Event) => void) | null = null;
     const closeGraph = () => {
-        document.querySelectorAll(".pz-graph-menu").forEach(element => element.remove());
+        document.querySelectorAll(".pz-graph-menu, .pz-graph-translate-pop").forEach(element => element.remove());
         if (viewportResizeHandler) window.removeEventListener("resize", viewportResizeHandler);
+        if (selectionHandler) document.removeEventListener("mouseup", selectionHandler, true);
+        if (outsideDismissHandler) {
+            document.removeEventListener("keydown", outsideDismissHandler, true);
+            root?.removeEventListener("wheel", outsideDismissHandler);
+        }
+        resizeObserver?.disconnect();
         overlay.remove();
         document.removeEventListener("keydown", handleWindowKey, true);
     };
@@ -167,6 +193,7 @@ export function openGraph(host: PluginHost, seed: SeedInput = {}): void {
     const startEl = root.querySelector<HTMLElement>('[data-role="graph-start"]')!;
     const canvasEl = root.querySelector<HTMLElement>('[data-role="graph-canvas"]')!;
     const detailEl = root.querySelector<HTMLElement>('[data-role="graph-detail"]')!;
+    const leftEl = root.querySelector<HTMLElement>(".pz-graph-left")!;
     const sideEl = root.querySelector<HTMLElement>('[data-role="graph-side"]')!;
     const tipEl = root.querySelector<HTMLElement>('[data-role="graph-tip"]')!;
     const matrixButton = root.querySelector<HTMLButtonElement>('[data-act="graph-matrix"]');
@@ -177,6 +204,11 @@ export function openGraph(host: PluginHost, seed: SeedInput = {}): void {
     const scaleMinEl = root.querySelector<HTMLElement>('[data-role="scale-min"]')!;
     const scaleMaxEl = root.querySelector<HTMLElement>('[data-role="scale-max"]')!;
     const scaleBarEl = root.querySelector<HTMLElement>('[data-role="scale-bar"]')!;
+    const scaleTrackEl = root.querySelector<HTMLElement>('[data-role="scale-track"]')!;
+    const scaleMaskLeftEl = root.querySelector<HTMLElement>('[data-role="scale-mask-left"]')!;
+    const scaleMaskRightEl = root.querySelector<HTMLElement>('[data-role="scale-mask-right"]')!;
+    const scaleFromHandle = root.querySelector<HTMLElement>('[data-scale-handle="from"]')!;
+    const scaleToHandle = root.querySelector<HTMLElement>('[data-scale-handle="to"]')!;
     const emptyEl = root.querySelector<HTMLElement>('[data-role="graph-empty"]');
     const mainEl = root.querySelector<HTMLElement>(".pz-graph-body")!;
     const listViewEl = root.querySelector<HTMLElement>('[data-role="graph-listview"]')!;
@@ -203,7 +235,7 @@ export function openGraph(host: PluginHost, seed: SeedInput = {}): void {
         windowEl.classList.toggle("is-compact", !expanded);
         const vw = window.innerWidth;
         const vh = window.innerHeight;
-        const width = Math.round(expanded ? Math.min(1200, vw - 48) : Math.min(760, vw - 32));
+        const width = Math.round(expanded ? Math.min(1200, vw - 48) : Math.min(460, vw - 32));
         windowEl.style.width = `${width}px`;
         windowEl.style.left = `${Math.max(8, (vw - width) / 2)}px`;
         if (expanded) {
@@ -285,6 +317,67 @@ export function openGraph(host: PluginHost, seed: SeedInput = {}): void {
     };
     window.addEventListener("resize", viewportResizeHandler);
 
+    // Column widths are user-resizable: drag the divider between the list / canvas and between
+    // the canvas / detail panel. Widths live in CSS custom properties so the flex bases follow.
+    const MIN_COL = 180;
+    for (const split of Array.from(windowEl.querySelectorAll<HTMLElement>(".pz-graph-split"))) {
+        const side = split.dataset.split === "left" ? "left" : "right";
+        let splitState: {x: number; width: number} | null = null;
+        split.addEventListener("pointerdown", event => {
+            if (event.button !== 0) return;
+            event.preventDefault();
+            event.stopPropagation();
+            const target = side === "left" ? leftEl : detailEl;
+            splitState = {x: event.clientX, width: target.getBoundingClientRect().width};
+            split.classList.add("is-active");
+            split.setPointerCapture(event.pointerId);
+        });
+        split.addEventListener("pointermove", event => {
+            if (!splitState) return;
+            const dx = event.clientX - splitState.x;
+            const next = side === "left" ? splitState.width + dx : splitState.width - dx;
+            const max = Math.max(MIN_COL, windowEl.clientWidth - 320);
+            const width = Math.round(Math.max(MIN_COL, Math.min(next, max)));
+            windowEl.style.setProperty(side === "left" ? "--pz-graph-left-w" : "--pz-graph-detail-w", `${width}px`);
+        });
+        const stopSplit = () => {
+            splitState = null;
+            split.classList.remove("is-active");
+        };
+        split.addEventListener("pointerup", stopSplit);
+        split.addEventListener("pointercancel", stopSplit);
+    }
+
+    // Drag the whole window by its header. The header is the only free surface: buttons and the
+    // seed text live there too, so anything interactive must opt out or the click is swallowed.
+    const headerEl = windowEl.querySelector<HTMLElement>(".pz-graph-header");
+    if (headerEl) {
+        let moveState: {x: number; y: number; left: number; top: number} | null = null;
+        headerEl.addEventListener("pointerdown", event => {
+            if (event.button !== 0) return;
+            const target = event.target as HTMLElement | null;
+            if (target?.closest("button, a, input, select, textarea, [data-act]")) return;
+            const rect = windowEl.getBoundingClientRect();
+            moveState = {x: event.clientX, y: event.clientY, left: rect.left, top: rect.top};
+            headerEl.classList.add("is-moving");
+            headerEl.setPointerCapture(event.pointerId);
+        });
+        headerEl.addEventListener("pointermove", event => {
+            if (!moveState) return;
+            const w = windowEl.offsetWidth;
+            const h = windowEl.offsetHeight;
+            const left = Math.max(4, Math.min(moveState.left + (event.clientX - moveState.x), window.innerWidth - w - 4));
+            const top = Math.max(4, Math.min(moveState.top + (event.clientY - moveState.y), window.innerHeight - h - 4));
+            Object.assign(windowEl.style, {left: `${left}px`, top: `${top}px`});
+        });
+        const stopMove = () => {
+            moveState = null;
+            headerEl.classList.remove("is-moving");
+        };
+        headerEl.addEventListener("pointerup", stopMove);
+        headerEl.addEventListener("pointercancel", stopMove);
+    }
+
     const nodeById = (id: string): GraphPaper | undefined => data?.nodes.find(node => node.id === id);
 
     const openOriginal = async (node: GraphPaper) => {
@@ -325,9 +418,11 @@ export function openGraph(host: PluginHost, seed: SeedInput = {}): void {
         if (!data) return null;
         if (highlight === "prior") return new Set(data.prior.map(paper => paper.id));
         if (highlight === "derivative") return new Set(data.derivative.map(paper => paper.id));
-        // Only hover dims the rest of the graph; a click just selects (like the original site).
-        if (!hoverId) return null;
-        return neighbourIds(hoverId);
+        // Hover takes precedence while the pointer is on a node; a selected node stays lit (with
+        // its neighbours) after the pointer leaves, which is what Connected Papers does.
+        const anchor = hoverId || selectedId;
+        if (!anchor) return null;
+        return neighbourIds(anchor);
     };
 
     // ---- rendering -------------------------------------------------------
@@ -386,9 +481,16 @@ export function openGraph(host: PluginHost, seed: SeedInput = {}): void {
         }
     };
 
-    /** Original site behaviour: the right panel only follows clicks, never hover. */
+    /**
+     * Connected Papers reads `getHoverPaper() || getSelectedPaper() || origin`. A click always
+     * arrives with the pointer on that node, so both agree; here the scene is re-rendered on
+     * selection and pointerover may not fire again, so the click handler pins hoverId to the
+     * clicked node explicitly. That keeps "click X shows X" true without breaking hover preview.
+     */
     const renderDetailForFocus = () => {
-        renderDetail(selectedId ? nodeById(selectedId) : undefined);
+        const hover = hoverId ? nodeById(hoverId) : undefined;
+        const selected = selectedId ? nodeById(selectedId) : undefined;
+        renderDetail(hover ?? selected ?? data?.seed);
     };
 
     const buildScene = () => {
@@ -545,11 +647,11 @@ export function openGraph(host: PluginHost, seed: SeedInput = {}): void {
             return;
         }
         if (matrixButton) matrixButton.disabled = false;
-        const openIn: Array<{label: string; href: string}> = [];
+        const openIn: Array<{label: string; title?: string; href: string}> = [];
         if (node.doi) openIn.push({label: "DOI", href: `https://doi.org/${node.doi}`});
         if (node.title) {
-            openIn.push({label: "Semantic Scholar", href: `https://www.semanticscholar.org/search?q=${encodeURIComponent(node.title)}`});
-            openIn.push({label: "Google Scholar", href: `https://scholar.google.com/scholar?q=${encodeURIComponent(node.title)}`});
+            openIn.push({label: "S2", title: "Semantic Scholar", href: `https://www.semanticscholar.org/search?q=${encodeURIComponent(node.title)}`});
+            openIn.push({label: "GS", title: "Google Scholar", href: `https://scholar.google.com/scholar?q=${encodeURIComponent(node.title)}`});
         }
         if (node.id) openIn.push({label: "OpenAlex", href: `https://openalex.org/${node.id}`});
         detailEl.innerHTML = `
@@ -563,13 +665,81 @@ export function openGraph(host: PluginHost, seed: SeedInput = {}): void {
     <span class="pz-graph-detail-stat">${node.citations.toLocaleString()} Citations</span>
     <button class="pz-graph-save" data-act="graph-matrix" title="保存到文献矩阵">🔖 保存</button>
   </div>
-  <div class="pz-graph-openin">Open in:${openIn.map(link => `<a href="#" data-act="graph-external" data-href="${escapeHtml(link.href)}">${escapeHtml(link.label)}</a>`).join("")}</div>
-  ${node.abstract ? `<div class="pz-graph-abstract">${escapeHtml(node.abstract)}</div>` : ""}
+  <div class="pz-graph-openin"><span class="pz-graph-openin-label">Open in:</span><span class="pz-graph-openin-links">${openIn.map(link => `<a href="#" data-act="graph-external" data-href="${escapeHtml(link.href)}"${link.title ? ` title="${escapeHtml(link.title)}"` : ""}>${escapeHtml(link.label)}</a>`).join("")}</span></div>
+  <div class="pz-graph-enrich" data-role="graph-enrich" hidden></div>
+  ${node.abstract ? `<div class="pz-graph-abstract" data-role="graph-abstract">${escapeHtml(node.abstract)}</div>` : ""}
   <div class="pz-graph-detail-actions">
     <button class="pz-graph-linkbtn" data-act="graph-reseed" data-id="${escapeHtml(node.id)}">🕸 Open graph</button>
     <button class="pz-graph-linkbtn" data-act="graph-add-origin" data-id="${escapeHtml(node.id)}">＋ Add origin</button>
+    <button class="pz-graph-linkbtn pz-graph-collect" data-act="graph-collect" data-id="${escapeHtml(node.id)}" title="把这篇文献收藏进思源">⭐ 收藏到思源</button>
   </div>`;
+        void enrichDetail(node);
     };
+
+    /**
+     * Fill the TLDR / open-access PDF area from Semantic Scholar. Cached per paper so moving the
+     * pointer across nodes does not hammer the (heavily throttled) anonymous pool, and every
+     * failure is silent: the panel simply keeps OpenAlex's own abstract.
+     */
+    const enrichDetail = async (node: GraphPaper) => {
+        const box = detailEl.querySelector<HTMLElement>('[data-role="graph-enrich"]');
+        if (!box) return;
+        const cached = s2Cache.get(node.id);
+        const apply = (paper: S2Paper | null) => {
+            if (!paper) return;
+            const parts: string[] = [];
+            if (paper.tldr) parts.push(`<div class="pz-graph-tldr"><b>TLDR</b> ${escapeHtml(paper.tldr)}</div>`);
+            if (paper.pdfUrl) {
+                parts.push(`<a class="pz-graph-pdf" href="#" data-act="graph-external" data-href="${escapeHtml(paper.pdfUrl)}" title="开放获取 PDF">📄 下载 PDF</a>`);
+            }
+            if (!parts.length) return;
+            box.innerHTML = parts.join("");
+            box.hidden = false;
+        };
+        if (cached !== undefined) {
+            apply(cached);
+            return;
+        }
+        const paper = await fetchSemanticScholar(host.store.state.settings, {
+            doi: node.doi,
+            title: node.title,
+            year: node.year,
+        });
+        s2Cache.set(node.id, paper);
+        // The panel may have been re-rendered for another node while this was in flight.
+        if (detailEl.querySelector('[data-role="graph-enrich"]') === box) apply(paper);
+    };
+
+    // Translate any selection made inside the detail panel (capture phase: the panel's own
+    // handlers call preventDefault, which would otherwise hide the selection before we read it).
+    // A mouseup without a usable selection means the user clicked elsewhere: dismiss the popover
+    // rather than leaving a stale translation pinned on screen.
+    selectionHandler = event => {
+        const target = event.target as HTMLElement | null;
+        if (target?.closest?.(".pz-graph-translate-pop")) return;
+        const selection = window.getSelection();
+        const text = selection?.toString().trim() || "";
+        const inDetail = Boolean(target?.closest?.(".pz-graph-detail"));
+        const anchorInDetail = Boolean(selection?.rangeCount &&
+            selection.getRangeAt(0).commonAncestorContainer.parentElement?.closest(".pz-graph-detail"));
+        if (!inDetail || !text || !anchorInDetail) {
+            closeSelectionPopover();
+            return;
+        }
+        showSelectionPopover(selection!);
+    };
+    document.addEventListener("mouseup", selectionHandler, true);
+
+    // Closing on click is not enough on its own: Escape and scrolling should dismiss it too, and a
+    // popover left behind after the graph re-renders would point at text that no longer exists.
+    const dismissHandler = (event: Event) => {
+        if (event instanceof KeyboardEvent && event.key !== "Escape") return;
+        if (!document.querySelector(".pz-graph-translate-pop")) return;
+        closeSelectionPopover();
+    };
+    document.addEventListener("keydown", dismissHandler, true);
+    root.addEventListener("wheel", dismissHandler, {passive: true});
+    outsideDismissHandler = dismissHandler;
 
     const renderSide = () => {
         if (!data) {
@@ -635,15 +805,102 @@ export function openGraph(host: PluginHost, seed: SeedInput = {}): void {
     const applyGraphVisibility = () => {
         if (!data) return;
         const visible = new Set(relationRows().map(node => node.id));
+        const filteredIds = new Set<string>();
         for (const [id, view] of nodeViews) {
             const node = nodeById(id);
             if (!node) continue;
             const filtered = !nodePassesFilter(node);
             const relationFiltered = Boolean(highlight) && !visible.has(id) && id !== data.seed.id;
+            if (filtered || relationFiltered) filteredIds.add(id);
             view.group.classList.toggle("is-filtered", filtered || relationFiltered);
+        }
+        // An edge is only as good as its weaker end: dim it as soon as either endpoint is filtered,
+        // otherwise stray lines keep the filtered nodes looking connected.
+        for (const edge of edgeViews) {
+            const dim = filteredIds.has(edge.from) || filteredIds.has(edge.to);
+            edge.line.classList.toggle("is-filtered", dim);
         }
         filterCountEl.textContent = `${relationRows().length} / ${Math.max(0, data.nodes.length - 1)} 篇`;
     };
+
+    // ---- year scale: draggable two-handle range filter -------------------------------
+    // The handles write into the same `filters.from` / `filters.to` the filter panel uses, so the
+    // two controls stay in sync and out-of-range nodes just dim (is-filtered) instead of hiding.
+
+    /** Fraction (0..1) of a year along the whole [low, high] axis. */
+    const yearToRatio = (year: number, low: number, high: number): number => {
+        if (high <= low) return 0;
+        return Math.min(1, Math.max(0, (year - low) / (high - low)));
+    };
+
+    const renderScaleHandles = () => {
+        if (!data) return;
+        const low = minYear();
+        const high = maxYear();
+        const fromYear = filters.from || low;
+        const toYear = filters.to || high;
+        const fromRatio = yearToRatio(fromYear, low, high);
+        const toRatio = yearToRatio(toYear, low, high);
+        scaleFromHandle.style.left = `${(fromRatio * 100).toFixed(2)}%`;
+        scaleToHandle.style.left = `${(toRatio * 100).toFixed(2)}%`;
+        // Dim the parts of the bar that are outside the selected range.
+        scaleMaskLeftEl.style.width = `${(fromRatio * 100).toFixed(2)}%`;
+        scaleMaskRightEl.style.width = `${((1 - toRatio) * 100).toFixed(2)}%`;
+        scaleFromHandle.title = `起始年份 ${fromYear}`;
+        scaleToHandle.title = `结束年份 ${toYear}`;
+        scaleFromHandle.dataset.value = String(fromYear);
+        scaleToHandle.dataset.value = String(toYear);
+    };
+
+    const yearAtClientX = (clientX: number): number => {
+        const rect = scaleTrackEl.getBoundingClientRect();
+        const low = minYear();
+        const high = maxYear();
+        if (rect.width <= 0 || high <= low) return low;
+        const ratio = Math.min(1, Math.max(0, (clientX - rect.left) / rect.width));
+        return Math.round(low + ratio * (high - low));
+    };
+
+    let scaleDrag: "from" | "to" | null = null;
+    const applyYearRange = (from: number, to: number) => {
+        const low = minYear();
+        const high = maxYear();
+        const nextFrom = Math.min(from, to);
+        const nextTo = Math.max(from, to);
+        // Clearing when the range covers everything keeps the graph fully lit and the panel blank.
+        filters.from = nextFrom <= low ? 0 : nextFrom;
+        filters.to = nextTo >= high ? 0 : nextTo;
+        filterYearFrom.value = filters.from ? String(filters.from) : "";
+        filterYearTo.value = filters.to ? String(filters.to) : "";
+        applyGraphVisibility();
+        renderScaleHandles();
+    };
+
+    for (const [handle, side] of [[scaleFromHandle, "from"], [scaleToHandle, "to"]] as const) {
+        handle.addEventListener("pointerdown", event => {
+            if (event.button !== 0) return;
+            event.preventDefault();
+            event.stopPropagation();
+            scaleDrag = side;
+            handle.classList.add("is-active");
+            handle.setPointerCapture(event.pointerId);
+        });
+        handle.addEventListener("pointermove", event => {
+            if (scaleDrag !== side) return;
+            const year = yearAtClientX(event.clientX);
+            if (side === "from") applyYearRange(year, filters.to || maxYear());
+            else applyYearRange(filters.from || minYear(), year);
+        });
+        const endDrag = () => {
+            if (scaleDrag !== side) return;
+            scaleDrag = null;
+            handle.classList.remove("is-active");
+            // Remember the range in the left list / detail, which depend on the filter.
+            renderAll();
+        };
+        handle.addEventListener("pointerup", endDrag);
+        handle.addEventListener("pointercancel", endDrag);
+    }
 
     let listSort: {key: "title" | "authors" | "year" | "citations" | "references" | "similarity"; dir: 1 | -1} = {key: "similarity", dir: -1};
 
@@ -706,7 +963,7 @@ export function openGraph(host: PluginHost, seed: SeedInput = {}): void {
         renderSide();
         renderListView();
         applyGraphVisibility();
-        renderDetail(selectedId ? nodeById(selectedId) : undefined);
+        renderDetailForFocus();
         if (data) {
             const low = minYear();
             const high = maxYear();
@@ -714,6 +971,7 @@ export function openGraph(host: PluginHost, seed: SeedInput = {}): void {
             scaleMinEl.textContent = String(low);
             scaleMaxEl.textContent = String(high);
             scaleBarEl.style.background = `linear-gradient(90deg, ${nodeColor(low, low, high)}, ${nodeColor(high, low, high)})`;
+            renderScaleHandles();
         } else {
             scaleEl.hidden = true;
         }
@@ -800,7 +1058,7 @@ export function openGraph(host: PluginHost, seed: SeedInput = {}): void {
 
     // Re-run the force layout when the dialog/canvas is resized, so the graph fills the space.
     let resizeTimer = 0;
-    const resizeObserver = new ResizeObserver(() => {
+    resizeObserver = new ResizeObserver(() => {
         if (!data) return;
         window.clearTimeout(resizeTimer);
         resizeTimer = window.setTimeout(() => {
@@ -813,6 +1071,7 @@ export function openGraph(host: PluginHost, seed: SeedInput = {}): void {
         }, 220);
     });
     resizeObserver.observe(canvasEl);
+
 
     const reseed = (node: GraphPaper) => {
         void load({doi: node.doi, title: node.title});
@@ -897,6 +1156,140 @@ export function openGraph(host: PluginHost, seed: SeedInput = {}): void {
         project.updatedAt = Date.now();
         void host.store.save();
         showMessage(`已加入「${project.name}」`, 2500);
+    };
+
+    /**
+     * Collect a graph node into a SiYuan database (attribute view). The kernel has no API to create
+     * a database, so the user creates one once and pastes its block id into the settings; this
+     * appends one row and fills the columns by name, tolerating whatever subset of columns exists.
+     */
+    const collectToSiYuan = async (node: GraphPaper) => {
+        const blockId = String(host.store.state.settings.graphCollectDatabaseBlockId || "").trim();
+        if (!blockId) {
+            showMessage("还没有设置收藏数据库：请在 设置 › 高级 里填入数据库块 ID", 5000, "error");
+            return;
+        }
+        try {
+            let info = await getAttrView(blockId);
+            const avId = info.avId;
+            if (!avId) {
+                showMessage("收藏失败：找不到该数据库块，请检查块 ID", 4000, "error");
+                return;
+            }
+            // Columns the collect writes. A missing one is created once so the user does not have
+            // to hand-build the schema before the first collect.
+            // Column schema is owned by collect.ts; derive it so the two cannot drift apart.
+            const wanted = collectColumnSchema();
+            const missing = wanted.filter(([name]) => !info.fields.some(field => field.name.trim() === name));
+            if (missing.length) {
+                // Append after the existing last column; an empty previousKeyID would put new
+                // columns at the very front, which pushes the primary key out of view.
+                let anchor = info.fields[info.fields.length - 1]?.id || "";
+                for (const [name, type] of missing) {
+                    try {
+                        await addAttrViewKey(avId, name, type, anchor);
+                    } catch (error) {
+                        console.warn(`[pdf-zotero] 新建列「${name}」失败`, error);
+                    }
+                }
+                info = await getAttrView(blockId);
+            }
+            const title = (node.title || node.id).slice(0, 200);
+            // De-duplicate on the primary column's text so repeated collects do not pile up.
+            const primary = info.fields.find(field => field.type === "block") ?? info.fields[0];
+            const cellText = (row: {cells: Record<string, any>}) => {
+                const value = row.cells[primary?.id ?? ""];
+                return String(value?.block?.content ?? value?.text?.content ?? value ?? "").trim();
+            };
+            if (info.rows.some(row => cellText(row) === title)) {
+                showMessage("这篇文献已经收藏过了", 2500);
+                return;
+            }
+            const beforeIds = new Set(info.rows.map(row => row.id));
+            await addAttrViewBlock(avId, blockId, title);
+            // addAttributeViewBlocks returns null, so the new row must be discovered by diffing
+            // ids. Matching on the primary text is unreliable: the kernel stores a shortened
+            // display string, and a mismatch here used to silently fall back to an unrelated row.
+            const after = await getAttrView(blockId);
+            const row = after.rows.find(candidate => !beforeIds.has(candidate.id))
+                ?? after.rows.find(candidate => cellText(candidate) === title);
+            if (!row?.id) {
+                showMessage("收藏失败：找不到新建的条目", 4000, "error");
+                return;
+            }
+            const byName = (name: string) => after.fields.find(field => field.name.trim() === name);
+
+            // Enrichment is best-effort: OpenAlex supplies topics, Semantic Scholar supplies the
+            // tldr / open-access PDF. Which sources answered is up to the data, not this call.
+            showMessage("正在获取关键词、分类与 TLDR…", 2500);
+            const settings = host.store.state.settings;
+            const [topics, s2] = await Promise.all([
+                fetchPaperTopics(settings, node.id),
+                fetchSemanticScholar(settings, {doi: node.doi, title: node.title, year: node.year}),
+            ]);
+
+            // All fallback chains live in buildCollectColumns, so a future source change only
+            // needs editing there rather than in this handler.
+            const columns = buildCollectColumns({paper: node, s2, keywords: topics.keywords, category: topics.category});
+            for (const columnValue of columns) {
+                if (isEmptyColumn(columnValue)) continue;
+                const column = byName(columnValue.name);
+                if (!column || column.type === "block") continue;
+                try {
+                    await setAttrViewBlockAttr(avId, blockId, row.id, column.id, cellValue(columnValue));
+                } catch (error) {
+                    // One mismatched column must not abort the whole collect.
+                    console.warn(`[pdf-zotero] 写入列「${columnValue.name}」失败`, error);
+                }
+            }
+            const filledCount = columns.filter(columnValue => !isEmptyColumn(columnValue)).length;
+            showMessage(`已收藏到数据库：${title.slice(0, 30)}（${filledCount} 列）`, 3000);
+        } catch (error: any) {
+            showMessage(`收藏失败：${error?.message || error}`, 4000, "error");
+        }
+    };
+
+    /**
+     * Selection translation inside the abstract. Drag-select any text in the detail panel and a
+     * small popover appears with the translation; the service comes from the plugin settings so it
+     * follows whatever the user configured for selection translation.
+     */
+    const translateSelection = async (text: string, popover: HTMLElement) => {
+        const service = activeTranslationService(host.store.state.settings);
+        if (!service) {
+            popover.textContent = "尚未配置翻译服务，请先到设置 › 翻译 添加一个";
+            return;
+        }
+        popover.textContent = "翻译中…";
+        try {
+            const result = await translateText(service, text, host.store.state.settings.translationDefaultTargetLang || "zh-CN");
+            popover.textContent = result.text || "（无译文）";
+        } catch (error: any) {
+            popover.textContent = `翻译失败：${error?.message || error}`;
+        }
+    };
+
+    const closeSelectionPopover = () => {
+        document.querySelectorAll(".pz-graph-translate-pop").forEach(element => element.remove());
+    };
+
+    const showSelectionPopover = (selection: Selection) => {
+        closeSelectionPopover();
+        const rect = selection.getRangeAt(0).getBoundingClientRect();
+        if (!rect.width || !rect.height) return;
+        const popover = document.createElement("div");
+        popover.className = "pz-graph-translate-pop";
+        popover.style.left = `${Math.min(window.innerWidth - 320, Math.max(8, rect.left))}px`;
+        popover.style.top = `${Math.min(window.innerHeight - 160, Math.max(8, rect.bottom + 8))}px`;
+        popover.innerHTML = `<button class="pz-graph-translate-pop-close" title="关闭">×</button><div class="pz-graph-translate-pop-body">翻译中…</div>`;
+        const bodyEl = popover.querySelector<HTMLElement>(".pz-graph-translate-pop-body")!;
+        popover.querySelector<HTMLElement>(".pz-graph-translate-pop-close")?.addEventListener("click", event => {
+            event.preventDefault();
+            event.stopPropagation();
+            closeSelectionPopover();
+        });
+        document.body.appendChild(popover);
+        void translateSelection(selection.toString().trim(), bodyEl);
     };
 
     const downloadFile = (name: string, text: string, mime = "text/plain") => {
@@ -1144,8 +1537,9 @@ export function openGraph(host: PluginHost, seed: SeedInput = {}): void {
     });
 
     root.addEventListener("click", async event => {
-        if (dragMoved) {
+        if (dragMoved || suppressNextClick) {
             dragMoved = false;
+            suppressNextClick = false;
             return;
         }
         const target = event.target as HTMLElement;
@@ -1245,6 +1639,11 @@ export function openGraph(host: PluginHost, seed: SeedInput = {}): void {
             addToMatrix();
             return;
         }
+        if (action === "graph-collect") {
+            const node = nodeById(target.closest<HTMLElement>("[data-id]")?.dataset.id || "");
+            if (node) await collectToSiYuan(node);
+            return;
+        }
         if (action === "graph-open") {
             const node = nodeById(target.closest<HTMLElement>("[data-id]")?.dataset.id || "");
             if (node) await openOriginal(node);
@@ -1268,16 +1667,33 @@ export function openGraph(host: PluginHost, seed: SeedInput = {}): void {
         const sideRow = target.closest<HTMLElement>(".pz-graph-row[data-node], .pz-graph-origin[data-node]");
         if (sideRow) {
             selectedId = sideRow.dataset.node || "";
+            hoverId = selectedId;
             syncSelection();
             applyFocus();
+            renderDetailForFocus();
             return;
         }
         const nodeEl = target.closest<SVGGElement>(".pz-graph-node[data-node]");
         if (nodeEl) {
-            selectedId = nodeEl.dataset.node || "";
+            // Selection already happened in pointerup (the captured pointer retargets clicks to
+            // the canvas, so it cannot be trusted here); just make sure the panel is in sync.
+            selectedId = nodeEl.dataset.node || selectedId;
             syncSelection();
             applyFocus();
+            renderDetailForFocus();
+            return;
         }
+        // Clicking empty canvas clears the selection, like Connected Papers. Scoped to the canvas:
+        // the listener is on the window root, so a click on the detail panel or header must not
+        // wipe the very selection the user is reading.
+        if (!target.closest(".pz-graph-canvas")) return;
+        if (target.closest(".pz-graph-start-overlay, .pz-graph-listview, .pz-graph-zoom, .pz-graph-scale")) return;
+        if (!selectedId) return;
+        selectedId = "";
+        hoverId = "";
+        syncSelection();
+        applyFocus();
+        renderDetailForFocus();
     });
 
     root.addEventListener("dblclick", event => {
@@ -1305,7 +1721,21 @@ export function openGraph(host: PluginHost, seed: SeedInput = {}): void {
 
     canvasEl.addEventListener("pointermove", event => {
         if (dragNodeId) {
-            if (!dragMoved) dragMoved = true;
+            // Only a real drag counts: a 1px jitter while pressing should still be a click, or the
+            // node can never be selected on a trackpad or a shaky hand.
+            if (!dragMoved) {
+                const dx = event.clientX - dragStart.x;
+                const dy = event.clientY - dragStart.y;
+                if (Math.hypot(dx, dy) < 4) return;
+                dragMoved = true;
+                if (pointerId !== null) {
+                    try {
+                        canvasEl.setPointerCapture(pointerId);
+                    } catch {
+                        // Capture is a nicety for leaving the window mid-drag; ignore failures.
+                    }
+                }
+            }
             const node = nodeById(dragNodeId);
             if (node) {
                 const scale = zoom || 1;
@@ -1316,6 +1746,19 @@ export function openGraph(host: PluginHost, seed: SeedInput = {}): void {
             return;
         }
         if (dragging) {
+            if (!dragMoved) {
+                const dx = event.clientX - dragStart.x;
+                const dy = event.clientY - dragStart.y;
+                if (Math.hypot(dx, dy) < 4) return;
+                dragMoved = true;
+                if (pointerId !== null) {
+                    try {
+                        canvasEl.setPointerCapture(pointerId);
+                    } catch {
+                        // Ignore: panning still works without capture.
+                    }
+                }
+            }
             panX = dragStart.panX + (event.clientX - dragStart.x);
             panY = dragStart.panY + (event.clientY - dragStart.y);
             applyTransform();
@@ -1333,6 +1776,7 @@ export function openGraph(host: PluginHost, seed: SeedInput = {}): void {
         hoverId = "";
         tipEl.hidden = true;
         applyFocus();
+        renderDetailForFocus();
     });
 
     canvasEl.addEventListener("mouseleave", () => {
@@ -1353,20 +1797,45 @@ export function openGraph(host: PluginHost, seed: SeedInput = {}): void {
             if (!node) return;
             dragNodeId = node.id;
             dragMoved = false;
+            pointerId = event.pointerId;
             dragStart = {x: event.clientX, y: event.clientY, panX, panY, nodeX: node.x || 0, nodeY: node.y || 0};
-            canvasEl.setPointerCapture(event.pointerId);
+            // Deliberately no setPointerCapture here: capturing retargets the following `click`
+            // to the canvas, and the click handler would then fail to see the node, so a plain
+            // click on a node could never select it. Capture is applied once a drag actually starts.
             return;
         }
         dragging = true;
         dragMoved = false;
+        pointerId = event.pointerId;
         dragStart = {x: event.clientX, y: event.clientY, panX, panY, nodeX: 0, nodeY: 0};
         canvasEl.classList.add("is-panning");
-        canvasEl.setPointerCapture(event.pointerId);
     });
 
     canvasEl.addEventListener("pointerup", () => {
+        // A pan drag also fires a click; remember that so the click handler does not clear the
+        // selection the user did not mean to drop.
+        if (dragging && dragMoved) suppressNextClick = true;
+        // Select on pointerup rather than relying on the click target: once the pointer is
+        // captured the click retargets to the canvas, so `closest('.pz-graph-node')` fails and a
+        // plain click on a node would never select it.
+        if (dragNodeId && !dragMoved) {
+            selectedId = dragNodeId;
+            hoverId = dragNodeId;
+            syncSelection();
+            applyFocus();
+            renderDetailForFocus();
+            suppressNextClick = true;
+        }
         dragging = false;
         dragNodeId = "";
+        if (pointerId !== null) {
+            try {
+                canvasEl.releasePointerCapture(pointerId);
+            } catch {
+                // The pointer may already be released; nothing to do.
+            }
+            pointerId = null;
+        }
         canvasEl.classList.remove("is-panning");
     });
 
@@ -1390,6 +1859,8 @@ export function openGraph(host: PluginHost, seed: SeedInput = {}): void {
         wheelFrame = requestAnimationFrame(tickWheelZoom);
     };
     canvasEl.addEventListener("wheel", event => {
+        // The list view lives inside the canvas element but scrolls on its own; let it keep the wheel.
+        if ((event.target as HTMLElement)?.closest?.(".pz-graph-listview")) return;
         event.preventDefault();
         const rect = canvasEl.getBoundingClientRect();
         wheelAnchor.x = event.clientX - rect.left;
